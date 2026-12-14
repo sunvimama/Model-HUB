@@ -9,12 +9,30 @@ case "$PORT" in
     ;;
 esac
 
-python -c 'from app import app; from models import init_models; init_models(app)'
+case "${INIT_SCHEMA:-true}" in
+  1|true|yes|on)
+    python -c 'from app import app; from models import init_models; init_models(app)'
+    ;;
+  0|false|no|off)
+    ;;
+  *)
+    echo "INIT_SCHEMA must be a boolean value" >&2
+    exit 1
+    ;;
+esac
+
+WEB_CONCURRENCY="${WEB_CONCURRENCY:-2}"
+case "$WEB_CONCURRENCY" in
+  ''|*[!0-9]*|0)
+    echo "WEB_CONCURRENCY must be a positive integer" >&2
+    exit 1
+    ;;
+esac
 
 exec gunicorn \
   --bind "0.0.0.0:${PORT}" \
   --worker-class gthread \
-  --workers 2 \
+  --workers "$WEB_CONCURRENCY" \
   --threads 4 \
   --timeout 240 \
   --graceful-timeout 30 \

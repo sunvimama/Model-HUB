@@ -41,6 +41,7 @@ services:
     environment:
       APP_ENV: production
       PORT: "8000"
+      INIT_SCHEMA: "true"
       AUTO_CREATE_SCHEMA: "false"
       REQUIRE_EMAIL_VERIFICATION: "true"
       PROXY_FIX_HOPS: "1"

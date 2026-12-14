@@ -1,0 +1,38 @@
+services:
+  - type: web
+    name: model-hub-sunvimama
+    runtime: docker
+    region: singapore
+    plan: free
+    branch: main
+    healthCheckPath: /health/ready
+    autoDeployTrigger: commit
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: REQUIRE_EMAIL_VERIFICATION
+        value: "true"
+      - key: PROXY_FIX_HOPS
+        value: "1"
+      - key: PORT
+        value: "10000"
+      - key: INIT_SCHEMA
+        value: "true"
+      - key: WEB_CONCURRENCY
+        value: "1"
+      - key: AUTO_CREATE_SCHEMA
+        value: "false"
+      - key: SECRET_KEY
+        generateValue: true
+      - key: CREDENTIAL_MASTER_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: RATELIMIT_STORAGE_URI
+        sync: false
+      - key: APP_OWNER_EMAIL
+        value: ""
+      - key: RESEND_API_KEY
+        sync: false
+      - key: MAIL_DEFAULT_SENDER
+        sync: false

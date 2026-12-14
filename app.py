@@ -12,6 +12,7 @@ from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from dotenv import load_dotenv
 from requests import RequestException
+import requests
 from sqlalchemy import cast, text
 from sqlalchemy.exc import SQLAlchemyError
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -66,6 +67,8 @@ def _login_email_rate_limit_key():
 
 
 def _password_reset_email_configured(app):
+    if app.config["RESEND_API_KEY"] and app.config["MAIL_DEFAULT_SENDER"]:
+        return True
     username = app.config["MAIL_USERNAME"]
     password = app.config["MAIL_PASSWORD"]
     return bool(
@@ -76,6 +79,24 @@ def _password_reset_email_configured(app):
 
 
 def _send_app_email(app, email, subject, content):
+    if app.config["RESEND_API_KEY"]:
+        try:
+            response = requests.post(
+                "https://api.resend.com/emails",
+                headers={"Authorization": f"Bearer {app.config['RESEND_API_KEY']}"},
+                json={
+                    "from": app.config["MAIL_DEFAULT_SENDER"],
+                    "to": [email],
+                    "subject": subject,
+                    "text": content,
+                },
+                timeout=app.config["MAIL_TIMEOUT"],
+            )
+            response.raise_for_status()
+        except RequestException as exc:
+            raise smtplib.SMTPException("Email delivery failed") from exc
+        return
+
     message = EmailMessage()
     message["Subject"] = subject
     message["From"] = app.config["MAIL_DEFAULT_SENDER"]
@@ -145,6 +166,13 @@ def create_app(test_config=None):
         "REQUIRE_EMAIL_VERIFICATION",
         "true" if app_env == "production" else "false",
     ).strip().lower() in {"1", "true", "yes", "on"}
+    public_base_url = os.getenv("PUBLIC_BASE_URL", "").strip()
+    if not public_base_url and app_env == "production":
+        external_hostname = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip().strip("/")
+        if external_hostname:
+            public_base_url = f"https://{external_hostname}"
+    if not public_base_url:
+        public_base_url = "http://127.0.0.1:5000"
     app.config.update(
         SECRET_KEY=os.getenv("SECRET_KEY") or (
             "" if app_env == "production" else secrets.token_urlsafe(48)
@@ -154,6 +182,7 @@ def create_app(test_config=None):
         REQUIRE_EMAIL_VERIFICATION=require_email_verification,
         SQLALCHEMY_DATABASE_URI=_database_url(),
         SQLALCHEMY_TRACK_MODIFICATIONS=False,
+        SQLALCHEMY_ENGINE_OPTIONS={"pool_pre_ping": True, "pool_recycle": 300},
         CREDENTIAL_MASTER_KEY=os.getenv("CREDENTIAL_MASTER_KEY"),
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
@@ -167,12 +196,13 @@ def create_app(test_config=None):
         MEDIA_READ_TIMEOUT=float(os.getenv("MEDIA_READ_TIMEOUT", "180")),
         MEDIA_MAX_RESPONSE_BYTES=int(os.getenv("MEDIA_MAX_RESPONSE_BYTES", "25000000")),
         RATELIMIT_STORAGE_URI=os.getenv("RATELIMIT_STORAGE_URI", "memory://"),
-        PUBLIC_BASE_URL=os.getenv("PUBLIC_BASE_URL", "http://127.0.0.1:5000").rstrip("/"),
+        PUBLIC_BASE_URL=public_base_url.rstrip("/"),
         MAIL_SERVER=os.getenv("MAIL_SERVER", "").strip(),
         MAIL_PORT=int(os.getenv("MAIL_PORT", "587")),
         MAIL_USE_TLS=os.getenv("MAIL_USE_TLS", "true").strip().lower() in {"1", "true", "yes", "on"},
         MAIL_USERNAME=os.getenv("MAIL_USERNAME", "").strip(),
         MAIL_PASSWORD=os.getenv("MAIL_PASSWORD", ""),
+        RESEND_API_KEY=os.getenv("RESEND_API_KEY", "").strip(),
         MAIL_DEFAULT_SENDER=os.getenv("MAIL_DEFAULT_SENDER", "").strip() or os.getenv("MAIL_USERNAME", "").strip(),
         MAIL_TIMEOUT=float(os.getenv("MAIL_TIMEOUT", "10")),
         PASSWORD_RESET_TOKEN_TTL_MINUTES=int(os.getenv("PASSWORD_RESET_TOKEN_TTL_MINUTES", "30")),
@@ -207,8 +237,10 @@ def create_app(test_config=None):
             raise RuntimeError("Production must use PostgreSQL with persistent storage")
         if not app.config["PUBLIC_BASE_URL"].startswith("https://"):
             raise RuntimeError("Production PUBLIC_BASE_URL must use HTTPS")
-        if not _password_reset_email_configured(app) or not app.config["MAIL_USE_TLS"]:
-            raise RuntimeError("Production email delivery requires configured SMTP with STARTTLS")
+        if not _password_reset_email_configured(app) or (
+            not app.config["RESEND_API_KEY"] and not app.config["MAIL_USE_TLS"]
+        ):
+            raise RuntimeError("Production email delivery requires Resend API or SMTP with STARTTLS")
         if not app.config["REQUIRE_EMAIL_VERIFICATION"]:
             raise RuntimeError("Production requires email verification for new accounts")
         if not app.config["RATELIMIT_STORAGE_URI"].startswith(("redis://", "rediss://")):

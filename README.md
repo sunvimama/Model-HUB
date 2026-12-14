@@ -79,12 +79,13 @@ An account can also open **My Providers** and add its own OpenAI-compatible, Ant
 
 ## Account verification and recovery
 
-Production deployments require email verification for new accounts. Verification and password-reset links use SMTP:
+Production deployments require email verification for new accounts. Verification and password-reset links can use SMTP with STARTTLS or Resend's HTTPS API:
 
 - `PUBLIC_BASE_URL` — the app's public origin; use the HTTPS deployment URL in production
 - `MAIL_SERVER`, `MAIL_PORT`, `MAIL_USE_TLS` — SMTP server settings (STARTTLS on port 587 by default)
 - `MAIL_USERNAME`, `MAIL_PASSWORD` — SMTP credentials; use an app password when your mail provider requires one
 - `MAIL_DEFAULT_SENDER` — verified sender address (defaults to `MAIL_USERNAME`)
+- `RESEND_API_KEY` — optional Resend API key. When set, email is sent over HTTPS, which works on hosts that block SMTP ports.
 - `PASSWORD_RESET_TOKEN_TTL_MINUTES` — link lifetime (30 minutes by default)
 - `EMAIL_VERIFICATION_TOKEN_TTL_MINUTES` — verification link lifetime (24 hours by default)
 
@@ -125,7 +126,13 @@ sh scripts/backup-postgres.sh .env.production ./backups
 
 Schedule it with the VPS's cron/systemd timer, copy backups off the VPS to encrypted storage, and retain a tested copy of `CREDENTIAL_MASTER_KEY` separately; database backups alone cannot decrypt saved user credentials. Restore with `docker compose --env-file .env.production exec -T db sh -c 'pg_restore --clean --if-exists --username="$POSTGRES_USER" --dbname="$POSTGRES_DB"' < backup.dump`. Backups contain account/provider metadata and must be protected as sensitive data.
 
-The app image initializes the schema before Gunicorn starts. The web process listens on `PORT` when set (default `8000`), so managed container platforms can provide their required port. Take a database backup before upgrades that change models, and roll out schema-changing versions with a single app deployment at a time. This Compose setup is a single-VPS baseline, not a substitute for managed database backups, external secret management, or a full incident-response/penetration review. Verify DNS, SMTP delivery, backup restoration, and provider connections in a staging deployment before opening registration publicly.
+The app image initializes the schema before Gunicorn starts unless `INIT_SCHEMA=false`; `WEB_CONCURRENCY` controls the worker count (default `2`). The web process listens on `PORT` when set (default `8000`), so managed container platforms can provide their required port. Take a database backup before upgrades that change models, and roll out schema-changing versions with a single app deployment at a time. This Compose setup is a single-VPS baseline, not a substitute for managed database backups, external secret management, or a full incident-response/penetration review. Verify DNS, email delivery, backup restoration, and provider connections in a staging deployment before opening registration publicly.
+
+## Free managed hosting
+
+The root `render.yaml` configures a free Render Docker web service in Singapore. It expects a free Neon PostgreSQL connection string, an Upstash Redis URL, and a Resend API key to be supplied as secrets during setup. Keep the Neon database URL in the SQLAlchemy-compatible form provided by Neon, and use the Upstash `rediss://` URL. The app initializes its schema on startup, suitable for this single-instance hobby deployment.
+
+Free hosting has availability and quota limits. Render sleeps the web service after 15 minutes without inbound traffic; the next request can take about a minute to start. Neon Free includes 1 GB storage and 100 compute hours per month, then scales to zero after inactivity. Upstash Free includes 250 MB, 500,000 commands, and 10 GB monthly bandwidth. Resend Free includes 3,000 emails per month, capped at 100 per day. Free databases do not include managed backups, so export important data regularly. These services are suitable for a hobby deployment, not a production availability guarantee. Use the Render-provided `onrender.com` URL; a custom domain requires owning a domain.
 
 ## Supported custom protocols
 
