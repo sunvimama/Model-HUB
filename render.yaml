@@ -11,7 +11,7 @@ services:
       - key: APP_ENV
         value: production
       - key: REQUIRE_EMAIL_VERIFICATION
-        value: "true"
+        value: "false"
       - key: PROXY_FIX_HOPS
         value: "1"
       - key: PORT
@@ -32,7 +32,3 @@ services:
         sync: false
       - key: APP_OWNER_EMAIL
         value: ""
-      - key: RESEND_API_KEY
-        sync: false
-      - key: MAIL_DEFAULT_SENDER
-        sync: false

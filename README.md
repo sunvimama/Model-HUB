@@ -79,7 +79,7 @@ An account can also open **My Providers** and add its own OpenAI-compatible, Ant
 
 ## Account verification and recovery
 
-Production deployments require email verification for new accounts. Verification and password-reset links can use SMTP with STARTTLS or Resend's HTTPS API:
+Email verification is optional. Set `REQUIRE_EMAIL_VERIFICATION=true` to require it for new accounts; that requires working email delivery. Verification and password-reset links can use SMTP with STARTTLS or Resend's HTTPS API:
 
 - `PUBLIC_BASE_URL` — the app's public origin; use the HTTPS deployment URL in production
 - `MAIL_SERVER`, `MAIL_PORT`, `MAIL_USE_TLS` — SMTP server settings (STARTTLS on port 587 by default)
@@ -105,7 +105,7 @@ python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().d
 openssl rand -hex 32
 ```
 
-Use those outputs for `SECRET_KEY`, `CREDENTIAL_MASTER_KEY`, and the 64-hex-character PostgreSQL/Redis passwords. Set `DOMAIN`, `APP_OWNER_EMAIL`, working SMTP credentials, and only the shared provider keys you intend to offer. Keep the environment file and generated credentials off source control. The app refuses production startup with weak/missing secrets, SQLite, non-HTTPS public URLs, missing SMTP/email verification, or in-memory rate-limit storage.
+Use those outputs for `SECRET_KEY`, `CREDENTIAL_MASTER_KEY`, and the 64-hex-character PostgreSQL/Redis passwords. Set `DOMAIN`, `APP_OWNER_EMAIL`, and only the shared provider keys you intend to offer. Keep the environment file and generated credentials off source control. The app refuses production startup with weak/missing secrets, SQLite, non-HTTPS public URLs, missing email delivery when email verification is enabled, or in-memory rate-limit storage.
 
 Start and inspect the stack:
 
@@ -130,9 +130,9 @@ The app image initializes the schema before Gunicorn starts unless `INIT_SCHEMA=
 
 ## Free managed hosting
 
-The root `render.yaml` configures a free Render Docker web service in Singapore. It expects a free Neon PostgreSQL connection string, an Upstash Redis URL, and a Resend API key to be supplied as secrets during setup. Keep the Neon database URL in the SQLAlchemy-compatible form provided by Neon, and use the Upstash `rediss://` URL. The app initializes its schema on startup, suitable for this single-instance hobby deployment.
+The root `render.yaml` configures a free Render Docker web service in Singapore. It expects a free Neon PostgreSQL connection string and an Upstash Redis URL to be supplied as secrets during setup. Keep the Neon database URL in the SQLAlchemy-compatible form provided by Neon, and use the Upstash `rediss://` URL. Email verification is off for this free deployment, so users can register and log in without an email provider; password reset is unavailable until one is configured. The app initializes its schema on startup, suitable for this single-instance hobby deployment.
 
-Free hosting has availability and quota limits. Render sleeps the web service after 15 minutes without inbound traffic; the next request can take about a minute to start. Neon Free includes 1 GB storage and 100 compute hours per month, then scales to zero after inactivity. Upstash Free includes 250 MB, 500,000 commands, and 10 GB monthly bandwidth. Resend Free includes 3,000 emails per month, capped at 100 per day. Free databases do not include managed backups, so export important data regularly. These services are suitable for a hobby deployment, not a production availability guarantee. Use the Render-provided `onrender.com` URL; a custom domain requires owning a domain.
+Free hosting has availability and quota limits. Render sleeps the web service after 15 minutes without inbound traffic; the next request can take about a minute to start. Neon Free includes 1 GB storage and 100 compute hours per month, then scales to zero after inactivity. Upstash Free includes 250 MB, 500,000 commands, and 10 GB monthly bandwidth. Free databases do not include managed backups, so export important data regularly. These services are suitable for a hobby deployment, not a production availability guarantee. Use the Render-provided `onrender.com` URL; a custom domain requires owning a domain. Since email verification is off, users can register with an address they do not control; this configuration does not grant verified-email owner privileges.
 
 ## Supported custom protocols
 

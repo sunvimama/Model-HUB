@@ -244,7 +244,7 @@ def test_forgot_password_explains_when_email_delivery_is_not_configured(auth_app
 
     response = client.get("/forgot-password")
 
-    assert b"Password recovery email is not configured yet" in response.data
+    assert b"Password recovery email is not configured" in response.data
 
 
 def test_expired_password_reset_token_is_rejected(auth_app):

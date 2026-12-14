@@ -237,12 +237,13 @@ def create_app(test_config=None):
             raise RuntimeError("Production must use PostgreSQL with persistent storage")
         if not app.config["PUBLIC_BASE_URL"].startswith("https://"):
             raise RuntimeError("Production PUBLIC_BASE_URL must use HTTPS")
-        if not _password_reset_email_configured(app) or (
-            not app.config["RESEND_API_KEY"] and not app.config["MAIL_USE_TLS"]
-        ):
-            raise RuntimeError("Production email delivery requires Resend API or SMTP with STARTTLS")
-        if not app.config["REQUIRE_EMAIL_VERIFICATION"]:
-            raise RuntimeError("Production requires email verification for new accounts")
+        email_delivery_configured = _password_reset_email_configured(app)
+        if app.config["REQUIRE_EMAIL_VERIFICATION"] and not email_delivery_configured:
+            raise RuntimeError("Email verification requires configured email delivery")
+        if email_delivery_configured and not app.config["RESEND_API_KEY"] and not app.config["MAIL_USE_TLS"]:
+            raise RuntimeError("Production SMTP email delivery requires STARTTLS")
+        if app.config["APP_OWNER_EMAIL"] and not app.config["REQUIRE_EMAIL_VERIFICATION"]:
+            raise RuntimeError("APP_OWNER_EMAIL requires email verification to prevent account impersonation")
         if not app.config["RATELIMIT_STORAGE_URI"].startswith(("redis://", "rediss://")):
             raise RuntimeError("Production rate limiting requires shared Redis storage")
     if app.config["PROXY_FIX_HOPS"] < 0:
@@ -362,7 +363,7 @@ def create_app(test_config=None):
                 if user:
                     error = "An account with that email already exists."
                 else:
-                    user = User(email=email)
+                    user = User(email=email, email_verified=False)
                     user.set_password(password)
                     db.session.add(user)
                     db.session.commit()
