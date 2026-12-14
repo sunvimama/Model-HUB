@@ -1,0 +1,149 @@
+{% extends "base.html" %}
+{% block title %}My Providers - AI Hub{% endblock %}
+{% block content %}
+<section class="page">
+  <div class="page-heading">
+    <div>
+      <p class="eyebrow">CUSTOM ENDPOINTS</p>
+      <h1>My Providers</h1>
+    </div>
+    <button class="button" type="button" data-open-provider-dialog>Add Custom Provider</button>
+  </div>
+
+  <section class="media-key-panel">
+    <div>
+      <p class="eyebrow">IMAGE &amp; VIDEO</p>
+      <h2>Personal media provider keys</h2>
+      <p class="muted">Keys are encrypted and never returned. Add your own account keys for image and video generation.</p>
+      <p class="muted">Site-wide shared keys are configured by the owner in the server environment, not here.</p>
+    </div>
+    <form id="media-credential-form" class="media-key-form">
+      <label>Provider
+        <select name="provider_id" id="media-provider-select" required>
+          <option value="cloudflare">Cloudflare Workers AI — FLUX.1 Schnell</option>
+          <option value="gemini">Google Gemini — image and video</option>
+          <option value="bigmodel">BigModel / Zhipu AI — CogVideoX-Flash</option>
+        </select>
+      </label>
+      <label>Label<input name="label" maxlength="100" placeholder="My media key" required></label>
+      <label>API key<input name="api_key" type="password" autocomplete="new-password" required></label>
+      <label id="cloudflare-account-field" hidden>Cloudflare account ID<input name="account_id" pattern="[a-fA-F0-9]{32}" maxlength="32" autocomplete="off"></label>
+      <label>Billing status
+        <select name="billing_status">
+          <option value="unknown" selected>Unknown (confirm before use)</option>
+          <option value="paid">Paid (confirm before use)</option>
+          <option value="free">Free (only if your provider plan confirms it)</option>
+        </select>
+      </label>
+      <button type="submit">Save encrypted key</button>
+      <p class="muted full">Choosing “free” is your own classification, not a provider verification. If unsure, leave it as unknown.</p>
+      <p id="media-key-form-status" class="form-status full" role="status"></p>
+    </form>
+    <div class="media-key-list">
+      {% for credential in media_credentials %}
+      <article class="media-key-item">
+        <div><strong>{{ credential.label }}</strong><span class="muted">{{ credential.provider_id }} · {{ credential.billing_status }} · ********</span></div>
+        <button type="button" class="danger" data-delete-media-credential="{{ credential.id }}">Delete key</button>
+      </article>
+      {% else %}
+      <p class="muted">No personal media keys saved.</p>
+      {% endfor %}
+    </div>
+  </section>
+
+  <div class="provider-grid">
+    {% for provider in providers %}
+    <article class="provider-card" data-provider-id="{{ provider.id }}">
+      <div class="provider-card-head">
+        <div>
+          <h2>{{ provider.name }}</h2>
+          <p>{{ provider.api_format }} / {{ provider.models|length }} models</p>
+        </div>
+        <span class="status {{ provider.connection_status }}">{{ provider.connection_status }}</span>
+      </div>
+      <dl class="provider-meta">
+        <div><dt>Billing</dt><dd>{{ provider.billing_status }}</dd></div>
+        <div><dt>Last success</dt><dd>{{ provider.last_successful_connection.strftime('%Y-%m-%d %H:%M') if provider.last_successful_connection else 'Never' }}</dd></div>
+        <div><dt>API key</dt><dd>{{ '********' if provider.encrypted_api_key else 'Not set' }}</dd></div>
+      </dl>
+      <div class="provider-actions">
+        <button type="button" class="secondary" data-test-provider="{{ provider.id }}">Test</button>
+        <button type="button" class="secondary" data-refresh-provider="{{ provider.id }}">Refresh</button>
+        {% if provider.enabled %}
+        <button type="button" data-disable-provider="{{ provider.id }}">Disable</button>
+        {% else %}
+        <button type="button" data-enable-provider="{{ provider.id }}" data-billing-status="{{ provider.billing_status }}">Enable</button>
+        {% endif %}
+        <button type="button" class="danger" data-delete-provider="{{ provider.id }}">Delete</button>
+      </div>
+    </article>
+    {% else %}
+    <div class="empty-state">
+      <h2>No custom providers yet</h2>
+      <p>Add an OpenAI-, Anthropic-, or Gemini-compatible endpoint.</p>
+    </div>
+    {% endfor %}
+  </div>
+</section>
+
+<dialog id="provider-dialog">
+  <form id="provider-form" method="dialog">
+    <div class="dialog-heading">
+      <div>
+        <p class="eyebrow">CUSTOM PROVIDER</p>
+        <h2>Add Provider</h2>
+      </div>
+      <button type="button" class="icon-button" data-close-provider-dialog aria-label="Close">x</button>
+    </div>
+
+    <div class="form-grid">
+      <label>Provider display name<input name="name" required></label>
+      <label>API base URL<input name="base_url" type="url" placeholder="https://api.example.com/v1" required></label>
+      <label>API key<input name="api_key" type="password" autocomplete="off"></label>
+      <label>API format
+        <select name="api_format" required>
+          <option value="openai">OpenAI-compatible API</option>
+          <option value="anthropic">Anthropic-compatible API</option>
+          <option value="gemini">Google Gemini-compatible API</option>
+          <option value="custom" disabled>Custom HTTP/REST (unsupported adapter)</option>
+        </select>
+      </label>
+      <label>Context window<input name="context_window" type="number" min="1"></label>
+      <label>Billing status
+        <select name="billing_status" id="billing-status">
+          <option value="unknown">Unknown (disabled until confirmed)</option>
+          <option value="free">Free</option>
+          <option value="paid">Paid</option>
+        </select>
+      </label>
+      <label>Input modalities
+        <select name="input_modalities" multiple>
+          <option value="text" selected>Text</option>
+          <option value="image">Image</option>
+          <option value="document">Document</option>
+          <option value="audio">Audio</option>
+          <option value="video">Video</option>
+        </select>
+      </label>
+      <label>Output modalities
+        <select name="output_modalities" multiple>
+          <option value="text" selected>Text</option>
+          <option value="image">Image</option>
+          <option value="audio">Audio</option>
+        </select>
+      </label>
+      <label class="full">Description<textarea name="description" rows="3"></textarea></label>
+      <label class="full">Custom headers (JSON object)<textarea name="custom_headers" rows="3" placeholder='{"X-Tenant": "example"}'></textarea></label>
+      <label class="full check"><input name="streaming_support" type="checkbox" checked> Streaming support</label>
+      <label class="full check" id="billing-acknowledgement"><input name="billing_acknowledged" type="checkbox"> I acknowledge that this provider may incur charges or use unknown-priced services.</label>
+    </div>
+
+    <div class="dialog-actions">
+      <button type="button" class="secondary" data-close-provider-dialog>Cancel</button>
+      <button type="button" class="secondary" id="test-provider-before-save">Test Connection</button>
+      <button type="submit">Save Provider</button>
+    </div>
+    <p id="provider-form-status" class="form-status" role="status"></p>
+  </form>
+</dialog>
+{% endblock %}

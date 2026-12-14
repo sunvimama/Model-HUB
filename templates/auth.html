@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}{{ 'Create account' if mode == 'register' else 'Log in' }} - AI Hub{% endblock %}
+{% block content %}
+<section class="auth-card">
+  <p class="eyebrow">AI HUB ACCOUNT</p>
+  <h1>{{ 'Create your account' if mode == 'register' else 'Welcome back' }}</h1>
+  {% if error %}<p class="auth-error" role="alert">{{ error }}</p>{% endif %}
+  {% if password_reset_success %}<p class="auth-success" role="status">Your password was updated. Log in with your new password.</p>{% endif %}
+  {% if request.args.get('verified') %}<p class="auth-success" role="status">Your email is verified. You can log in now.</p>{% endif %}
+  <form method="post">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Email<input name="email" type="email" autocomplete="email" required></label>
+    <label>Password<input name="password" type="password" autocomplete="{{ 'new-password' if mode == 'register' else 'current-password' }}" required minlength="{{ 12 if mode == 'register' else 1 }}"></label>
+    {% if mode == 'register' and require_email_verification %}
+      <p class="auth-hint">You'll need to verify your email before signing in.</p>
+    {% endif %}
+    {% if mode == 'login' %}
+      <a class="forgot-password-link" href="{{ url_for('forgot_password') }}">Forgot password?</a>
+    {% endif %}
+    <button type="submit">{{ 'Create account' if mode == 'register' else 'Log in' }}</button>
+  </form>
+  <p class="auth-switch">
+    {% if mode == 'register' %}Already registered? <a href="{{ url_for('login') }}">Log in</a>
+    {% else %}Need an account? <a href="{{ url_for('register') }}">Register</a>{% endif %}
+  </p>
+</section>
+{% endblock %}

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf_token }}">
+  <title>{% block title %}AI Hub{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+</head>
+<body data-app-owner="{{ 'true' if is_app_owner else 'false' }}">
+  <header class="site-header">
+    <a class="brand" href="/">AI Hub</a>
+    <nav>
+      <a href="/">Chat</a>
+      <a href="/providers">My Providers</a>
+    </nav>
+    {% if current_user %}
+    <div class="account">
+      <span>{{ current_user.email }}</span>
+      <form method="post" action="{{ url_for('logout') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button class="secondary" type="submit">Log out</button>
+      </form>
+    </div>
+    {% endif %}
+  </header>
+  <main>{% block content %}{% endblock %}</main>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Verify your email - AI Hub{% endblock %}
+{% block content %}
+<section class="auth-card">
+  <p class="eyebrow">EMAIL VERIFICATION</p>
+  {% if invalid %}
+    <h1>Link unavailable</h1>
+    <p class="auth-error" role="alert">This verification link is invalid or has expired.</p>
+    <p class="auth-switch"><a href="{{ url_for('resend_verification') }}">Request another link</a></p>
+  {% else %}
+    <h1>Verify your email</h1>
+    <p>Confirm this address to activate your AI Hub account.</p>
+    <form method="post">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="token" value="{{ token }}">
+      <button type="submit">Verify email</button>
+    </form>
+  {% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+!.env.production.example
+.venv
+__pycache__
+*.py[cod]
+.pytest_cache
+instance
+tests
+backups
+.git
+.vscode

@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Paid models unavailable - AI Hub{% endblock %}
+{% block content %}
+<section class="page payment-gate-page">
+  <p class="eyebrow">PAYMENTS NOT ENABLED</p>
+  <h1>Paid app models aren’t available to this account.</h1>
+  <p class="subtitle">Models using AI Hub’s shared paid or unknown-priced provider keys are reserved for the app owner. No payment is being requested or collected.</p>
+  <p class="subtitle">You can continue with free shared models or connect your own provider and use your own API key. A payment gateway can be added here later.</p>
+  <div class="payment-gate-actions">
+    <a class="button" href="/">Back to chat</a>
+    <a class="button secondary" href="/providers">Manage My Providers</a>
+  </div>
+</section>
+{% endblock %}
