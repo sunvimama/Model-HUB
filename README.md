@@ -89,7 +89,7 @@ Email verification is optional. Set `REQUIRE_EMAIL_VERIFICATION=true` to require
 - `PASSWORD_RESET_TOKEN_TTL_MINUTES` — link lifetime (30 minutes by default)
 - `EMAIL_VERIFICATION_TOKEN_TTL_MINUTES` — verification link lifetime (24 hours by default)
 
-Verification and reset tokens are stored as hashes, expire, and can only be used once. Email verification links require a user-confirmed POST, so link scanners do not activate accounts just by opening the URL. Password changes invalidate existing login sessions. Registration, login, reset, and resend endpoints have rate limits; registration and resend responses do not reveal whether an address has an account. Legacy accounts are treated as verified when the verification column is added.
+When verification is enabled, verification and reset tokens are stored as hashes, expire, and can only be used once. Email verification links require a user-confirmed POST, so link scanners do not activate accounts just by opening the URL. Password changes invalidate existing login sessions. Registration, login, reset, and resend endpoints have rate limits. Legacy accounts are treated as verified when the verification column is added.
 
 ## Docker VPS production deployment
 
@@ -133,6 +133,18 @@ The app image initializes the schema before Gunicorn starts unless `INIT_SCHEMA=
 The root `render.yaml` configures a free Render Docker web service in Singapore. It expects a free Neon PostgreSQL connection string and an Upstash Redis URL to be supplied as secrets during setup. Keep the Neon database URL in the SQLAlchemy-compatible form provided by Neon, and use the Upstash `rediss://` URL. Email verification is off for this free deployment, so users can register and log in without an email provider; password reset is unavailable until one is configured. The app initializes its schema on startup, suitable for this single-instance hobby deployment.
 
 Free hosting has availability and quota limits. Render sleeps the web service after 15 minutes without inbound traffic; the next request can take about a minute to start. Neon Free includes 1 GB storage and 100 compute hours per month, then scales to zero after inactivity. Upstash Free includes 250 MB, 500,000 commands, and 10 GB monthly bandwidth. Free databases do not include managed backups, so export important data regularly. These services are suitable for a hobby deployment, not a production availability guarantee. Use the Render-provided `onrender.com` URL; a custom domain requires owning a domain. Since email verification is off, users can register with an address they do not control; this configuration does not grant verified-email owner privileges.
+
+### Automatic database backups
+
+`.github/workflows/backup-neon.yml` creates an encrypted PostgreSQL backup every Sunday at 03:00 Dhaka time, and can also be started manually from GitHub Actions. It stores the custom-format database dump and the matching `CREDENTIAL_MASTER_KEY` together in an AES-256 encrypted GitHub Actions artifact. Artifacts are retained for 90 days; download older backups to encrypted storage if you need to keep them longer. Excel is not used as the backup format because it cannot restore the database schema or encrypted provider credentials.
+
+Before the first run, add these GitHub Actions repository secrets under **Settings → Secrets and variables → Actions**:
+
+- `NEON_DATABASE_URL` — the Neon PostgreSQL connection string, including its SSL options
+- `CREDENTIAL_MASTER_KEY` — the same key configured on Render; a database-only restore cannot decrypt saved provider credentials without it
+- `BACKUP_ENCRYPTION_PASSPHRASE` — a strong unique passphrase; keep a copy in a password manager separate from GitHub
+
+Download an artifact and decrypt it with GPG using `BACKUP_ENCRYPTION_PASSPHRASE`; then extract `backup.tar.gz` to get `database.dump` and `credential-master-key.txt`. Restore the dump into a separate Neon database first with `pg_restore --no-owner --no-privileges --dbname="$DATABASE_URL" database.dump`, then point the app at that database and restore the matching master key in Render. Do not restore over the live database unless you intend to replace its contents. GitHub may delay scheduled runs, and disables scheduled workflows in public repositories after 60 days without repository activity; check the Actions page periodically and re-enable the workflow if needed.
 
 ## Supported custom protocols
 

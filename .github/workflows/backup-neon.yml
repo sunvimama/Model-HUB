@@ -1,0 +1,66 @@
+name: Scheduled Neon backup
+
+on:
+  schedule:
+    # Sundays at 03:00 in Dhaka (UTC+6).
+    - cron: "0 21 * * 6"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Create and encrypt database backup
+        id: backup
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          CREDENTIAL_MASTER_KEY: ${{ secrets.CREDENTIAL_MASTER_KEY }}
+          BACKUP_ENCRYPTION_PASSPHRASE: ${{ secrets.BACKUP_ENCRYPTION_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          test -n "$DATABASE_URL" || { echo "NEON_DATABASE_URL is not configured" >&2; exit 1; }
+          test -n "$CREDENTIAL_MASTER_KEY" || { echo "CREDENTIAL_MASTER_KEY is not configured" >&2; exit 1; }
+          test -n "$BACKUP_ENCRYPTION_PASSPHRASE" || { echo "BACKUP_ENCRYPTION_PASSPHRASE is not configured" >&2; exit 1; }
+
+          work_dir="$(mktemp -d "$RUNNER_TEMP/model-hub-backup.XXXXXX")"
+          trap 'rm -rf "$work_dir"' EXIT
+
+          printf '%s' "$CREDENTIAL_MASTER_KEY" > "$work_dir/credential-master-key.txt"
+
+          for delay in 0 10 20; do
+            sleep "$delay"
+            if docker run --rm --env DATABASE_URL postgres:18-alpine \
+              sh -ec 'pg_dump --format=custom --no-owner --no-privileges "$DATABASE_URL"' \
+              > "$work_dir/database.dump.tmp"; then
+              mv "$work_dir/database.dump.tmp" "$work_dir/database.dump"
+              break
+            fi
+            rm -f "$work_dir/database.dump.tmp"
+          done
+          test -s "$work_dir/database.dump" || { echo "pg_dump failed after retries" >&2; exit 1; }
+
+          printf '%s' "$BACKUP_ENCRYPTION_PASSPHRASE" > "$work_dir/passphrase.txt"
+          tar -C "$work_dir" -czf "$work_dir/backup.tar.gz" database.dump credential-master-key.txt
+
+          backup_file="$RUNNER_TEMP/model-hub-$(date -u +%Y%m%dT%H%M%SZ).tar.gz.gpg"
+          gpg --batch --yes --pinentry-mode loopback \
+            --passphrase-file "$work_dir/passphrase.txt" \
+            --symmetric --cipher-algo AES256 \
+            --output "$backup_file" "$work_dir/backup.tar.gz"
+
+          echo "file=$backup_file" >> "$GITHUB_OUTPUT"
+
+      - name: Store encrypted backup for 90 days
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-hub-db-backup-${{ github.run_id }}
+          path: ${{ steps.backup.outputs.file }}
+          if-no-files-found: error
+          retention-days: 90
