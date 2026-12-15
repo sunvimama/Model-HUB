@@ -15,6 +15,7 @@ from requests import RequestException
 import requests
 from sqlalchemy import cast, text
 from sqlalchemy.exc import SQLAlchemyError
+from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from models import (
@@ -58,6 +59,13 @@ def _database_url():
 
 def _json_request():
     return request.path.startswith("/api/")
+
+
+def _rate_limit_key():
+    # Signed-in API traffic is limited per account, so people behind one
+    # office or campus IP do not share a single bucket.
+    user_id = session.get("user_id")
+    return f"user:{user_id}" if user_id else get_remote_address()
 
 
 def _login_email_rate_limit_key():
@@ -261,7 +269,7 @@ def create_app(test_config=None):
         init_models(app)
 
     limiter = Limiter(
-        key_func=get_remote_address,
+        key_func=_rate_limit_key,
         app=app,
         default_limits=["200 per hour", "30 per minute"],
         storage_uri=app.config["RATELIMIT_STORAGE_URI"],
@@ -287,7 +295,13 @@ def create_app(test_config=None):
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
             submitted = request.headers.get("X-CSRF-Token") or request.form.get("csrf_token")
             if not submitted or not secrets.compare_digest(submitted, session["csrf_token"]):
-                return jsonify({"error": "Invalid or missing CSRF token"}), 400
+                if _json_request():
+                    return jsonify({
+                        "error": "Your session expired. Reload the page and try again.",
+                        "kind": "csrf",
+                    }), 400
+                # A stale form (for example after a restart); reload it with a fresh token.
+                return redirect(request.full_path.rstrip("?"), code=303)
 
         if request.endpoint in {
             "login", "register", "forgot_password", "reset_password",
@@ -446,7 +460,7 @@ def create_app(test_config=None):
         )
 
     @app.route("/forgot-password", methods=["GET", "POST"])
-    @limiter.limit("5 per hour")
+    @limiter.limit("5 per hour", methods=["POST"])
     def forgot_password():
         message = None
         if request.method == "POST":
@@ -477,7 +491,7 @@ def create_app(test_config=None):
         )
 
     @app.route("/reset-password", methods=["GET", "POST"])
-    @limiter.limit("10 per hour")
+    @limiter.limit("10 per hour", methods=["POST"])
     def reset_password():
         error = None
         invalid = False
@@ -503,7 +517,12 @@ def create_app(test_config=None):
                 session.clear()
                 session["csrf_token"] = secrets.token_urlsafe(32)
                 return redirect(url_for("login", reset="1"))
-        return render_template("reset_password.html", invalid=invalid, error=error)
+        return render_template(
+            "reset_password.html",
+            invalid=invalid,
+            error=error,
+            token=request.form.get("token", "") if error else "",
+        )
 
     @app.route("/logout", methods=["POST"])
     def logout():
@@ -608,6 +627,7 @@ def create_app(test_config=None):
         return jsonify(store.set_enabled(provider, False).to_dict())
 
     @app.route("/api/models")
+    @limiter.limit("120 per minute")
     def models_api():
         models = registry.models_for_user(g.current_user.id)
         return jsonify({"models": models, "provider_errors": registry.discovery_errors})
@@ -681,6 +701,7 @@ def create_app(test_config=None):
             return jsonify({"error": "Media provider connection failed. Check its configuration and try again."}), 502
 
     @app.route("/api/media/jobs/<job_id>")
+    @limiter.limit("120 per minute")
     def media_job_status(job_id):
         job = media.get_job(g.current_user.id, job_id)
         if not job:
@@ -708,6 +729,7 @@ def create_app(test_config=None):
             return jsonify({"error": "Could not check the media generation status. Please retry."}), 502
 
     @app.route("/api/usage")
+    @limiter.limit("120 per minute")
     def usage_api():
         since = utcnow() - timedelta(days=1)
         shared_values = db.session.query(
@@ -770,13 +792,14 @@ def create_app(test_config=None):
         })
 
     @app.route("/api/chat", methods=["POST"])
+    @limiter.limit("40 per minute;600 per hour")
     def chat():
         data = request.get_json(silent=True) or {}
         model_id = data.get("model")
         messages = data.get("messages", [])
         if not isinstance(messages, list) or not messages:
             return jsonify({"error": "At least one chat message is required"}), 400
-        if not model_id:
+        if not model_id or not isinstance(model_id, str):
             return jsonify({"error": "model is required"}), 400
         max_tokens = data.get("max_tokens")
         if max_tokens is not None and (
@@ -803,7 +826,30 @@ def create_app(test_config=None):
                 if exc.kind == "app_paid_model_restricted" else None,
             }), exc.status_code
         except Exception:
+            app.logger.exception("Chat completion failed for %s", model_id)
             return jsonify({"error": "The selected provider failed. Check its configuration and try again."}), 502
+
+    @app.errorhandler(HTTPException)
+    def http_error(exc):
+        if not _json_request():
+            return exc
+        messages = {
+            413: "That request is too large. Remove attachments or shorten the conversation.",
+            429: "Too many requests. Wait a moment and try again.",
+        }
+        return jsonify({
+            "error": messages.get(exc.code, exc.description or exc.name),
+            "kind": "rate_limited" if exc.code == 429 else None,
+        }), exc.code
+
+    @app.after_request
+    def security_headers(response):
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        if app.config.get("APP_ENV") == "production":
+            response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+        return response
 
     @app.errorhandler(UnsupportedFormatError)
     def unsupported_format(exc):

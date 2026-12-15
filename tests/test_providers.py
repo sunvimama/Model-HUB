@@ -213,7 +213,7 @@ def test_unsupported_format_is_rejected(client):
 def test_csrf_required_for_mutations(client):
     response = client.post("/api/providers", json=provider_payload())
     assert response.status_code == 400
-    assert response.get_json()["error"] == "Invalid or missing CSRF token"
+    assert response.get_json()["kind"] == "csrf"
 
 
 def test_shared_provider_models_and_chat_use_server_key(app, client, monkeypatch):

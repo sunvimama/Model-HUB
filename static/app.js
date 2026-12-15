@@ -5,13 +5,16 @@ const MODEL_CHECK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MODEL_FAILURE_TTL_MS = 60 * 1000;
 const MAX_BEST_CANDIDATES = 8;
 const COUNCIL_MAX_TOKENS = {
-  independent: 160,
-  cross_exam: 96,
-  rebuttals: 128,
-  final_positions: 128,
-  consensus_proposals: 160,
-  consensus_votes: 16,
+  answer: 260,
+  review: 240,
+  synthesis: 380,
+  ratify: 32,
 };
+const COUNCIL_CONCURRENCY = 4;
+// Jaccard overlap of content words between KEY digests; conservative so the
+// review round is skipped only when independent answers clearly coincide.
+const COUNCIL_AGREEMENT_THRESHOLD = 0.55;
+const AVAILABILITY_CHECK_MAX_TOKENS = 16;
 const RECOMMENDED_MODELS = [
   "nvidia/nemotron-3-ultra-550b-a55b:free",
   "google/gemma-4-31b-it:free",
@@ -175,13 +178,21 @@ async function api(path, options = {}) {
       ...(options.headers || {}),
     },
   });
-  const data = await response.json();
+  let data = {};
+  try {
+    data = await response.json();
+  } catch {
+    data = {};
+  }
   if (!response.ok) {
-    const error = new Error(data.error || "Request failed");
+    const fallback = {
+      413: "That request is too large. Remove attachments or shorten the conversation.",
+      429: "Too many requests. Wait a moment and try again.",
+      502: "The server is starting up or a provider is unavailable. Try again in a moment.",
+      503: "The server is starting up. Try again in a moment.",
+    };
+    const error = new Error(data.error || fallback[response.status] || `Request failed (${response.status})`);
     error.data = data;
-    if (data.kind === "app_paid_model_restricted") {
-      window.location.assign(data.redirect_url || "/payment-required");
-    }
     throw error;
   }
   return data;
@@ -243,7 +254,7 @@ function renderModelOptions() {
   if (!select) return;
   const previous = select.value || readPreference("model-selection", AUTO_BEST_MODEL_ID);
   const filter = $("#model-filter")?.value || "all";
-  let visibleModels = modelState.models;
+  let visibleModels = modelState.models.filter(isTextChatModel);
   if (filter === "shared") visibleModels = visibleModels.filter(model => model.source === "shared");
   if (filter === "custom") visibleModels = visibleModels.filter(model => model.source === "custom");
   if (filter === "free") visibleModels = visibleModels.filter(model => model.billing_status === "free");
@@ -386,13 +397,23 @@ async function loadModels() {
   if (!$("#model-select")) return;
   try {
     const result = await api("/api/models");
-    modelState.models = (result.models || []).filter(model => model.source !== "automatic");
+    const loaded = (result.models || []).filter(model => model.source !== "automatic");
+    // App-provided paid/unknown models are owner-only; listing them for other
+    // accounts only leads to a payment page, so they are not offered at all.
+    modelState.models = loaded.filter(model => !isAppProvidedPaidModel(model));
+    modelState.hiddenModelCount = loaded.length - modelState.models.length;
     renderModelOptions();
     renderBestCandidates();
     renderCouncilParticipants();
     const status = $("#model-status");
     if (status) {
-      status.textContent = result.provider_errors?.map(error => `${error.provider}: ${error.message}`).join(" ") || "";
+      const hidden = modelState.hiddenModelCount
+        ? `${modelState.hiddenModelCount} paid app models are reserved for the site owner; add your own provider key to use paid models.`
+        : "";
+      status.textContent = [
+        ...(result.provider_errors || []).map(error => `${error.provider}: ${error.message}`),
+        hidden,
+      ].filter(Boolean).join(" ");
     }
   } catch (error) {
     const status = $("#model-status");
@@ -400,7 +421,13 @@ async function loadModels() {
   }
 }
 
-async function loadUsage() {
+let usageRefreshTimer = null;
+function loadUsage() {
+  clearTimeout(usageRefreshTimer);
+  usageRefreshTimer = setTimeout(refreshUsage, 1500);
+}
+
+async function refreshUsage() {
   const summary = $("#usage-summary");
   if (!summary) return;
   try {
@@ -468,7 +495,7 @@ function updateParticipantCount() {
   if (note) {
     note.textContent = participants.length < 2
       ? "Test and select at least two models before starting. Paid/unknown models require confirmation."
-      : `Up to ${participants.length * COUNCIL_ROUNDS.length} model requests (${participants.length} participants × ${COUNCIL_ROUNDS.length} rounds). Paid/unknown models require confirmation.`;
+      : `${participants.length + 1}–${participants.length * 3} model requests: rounds run in parallel, and review/ratification are skipped when the models already agree. Paid/unknown models require confirmation.`;
   }
   if (verifiedHelp) {
     const verifiedCount = verifiedCouncilModels().length;
@@ -616,6 +643,7 @@ async function checkBestCandidates() {
           model,
           [{ role: "user", content: "Reply only with OK. This is a brief availability and speed check." }],
           billingAcknowledged,
+          AVAILABILITY_CHECK_MAX_TOKENS,
         );
         succeeded += 1;
       } catch (error) {
@@ -633,148 +661,345 @@ async function checkBestCandidates() {
   }
 }
 
+// Chat context compression. The full conversation stays in the page, but each
+// request carries only the most recent turns within a character budget, older
+// turns as a condensed digest, and only the newest image, so the cost of a
+// message no longer grows with the length of the chat.
+const CHAT_CONTEXT_CHAR_BUDGET = 24000;
+const CHAT_MIN_RECENT_MESSAGES = 6;
+const CHAT_DIGEST_CHAR_LIMIT = 6000;
+const CHAT_IMAGE_SIZE_ESTIMATE = 1500;
+
+function chatMessageText(message) {
+  if (typeof message.content === "string") return message.content;
+  return (message.content || []).filter(block => block.type === "text").map(block => block.text).join(" ");
+}
+
+function chatMessageSize(message) {
+  if (typeof message.content === "string") return message.content.length;
+  return (message.content || []).reduce((size, block) =>
+    size + (block.type === "text" ? String(block.text || "").length : CHAT_IMAGE_SIZE_ESTIMATE), 0);
+}
+
+function compactChatHistory(messages) {
+  let latestImage = -1;
+  messages.forEach((message, index) => {
+    if (Array.isArray(message.content) && message.content.some(block => block.type === "image_url")) {
+      latestImage = index;
+    }
+  });
+  const cleaned = messages.map((message, index) =>
+    Array.isArray(message.content) && index !== latestImage
+      ? { role: message.role, content: `${chatMessageText(message)} [earlier image omitted]` }
+      : message,
+  );
+  let used = 0;
+  let start = cleaned.length;
+  while (start > 0) {
+    const size = chatMessageSize(cleaned[start - 1]);
+    if (cleaned.length - start >= CHAT_MIN_RECENT_MESSAGES && used + size > CHAT_CONTEXT_CHAR_BUDGET) break;
+    used += size;
+    start -= 1;
+  }
+  if (start === 0) return cleaned;
+  if (cleaned[start]?.role === "assistant" && start < cleaned.length - 1) start += 1;
+  let digest = cleaned.slice(0, start)
+    .map(message => `${message.role === "assistant" ? "Assistant" : "User"}: ${shortenCouncilText(chatMessageText(message), 40)}`)
+    .join("\n");
+  if (digest.length > CHAT_DIGEST_CHAR_LIMIT) digest = `…${digest.slice(-CHAT_DIGEST_CHAR_LIMIT)}`;
+  const recent = cleaned.slice(start);
+  return [
+    { role: "user", content: `Condensed summary of our earlier conversation, for context:\n${digest}` },
+    { role: "assistant", content: "Understood. I'll use that context." },
+    ...recent,
+  ];
+}
+
+// Adaptive Council: answer → review (skipped when answers already agree) →
+// one synthesis by the most central peer → short ratification votes (skipped
+// when every peer already agreed). Later rounds see model-written KEY digests
+// instead of truncated transcripts, so each prompt stays small and complete.
 const COUNCIL_ROUNDS = [
-  { key: "independent", title: "01 · Independent answers" },
-  { key: "cross_exam", title: "02 · Cross-examination" },
-  { key: "rebuttals", title: "03 · Rebuttals" },
-  { key: "final_positions", title: "04 · Final positions" },
-  { key: "consensus_proposals", title: "05 · Combined-answer proposals" },
-  { key: "consensus_votes", title: "06 · Peer vote" },
+  { key: "answer", title: "01 · Independent answers" },
+  { key: "review", title: "02 · Peer review & revision" },
+  { key: "synthesis", title: "03 · Synthesis" },
+  { key: "ratify", title: "04 · Ratification" },
 ];
+const COUNCIL_STOPWORDS = new Set((
+  "about after also and are because been but can could does for from had has have how into its may " +
+  "might more most must not only other over should than that the their them then there these they " +
+  "this those through very was were what when where which while who will with would you your"
+).split(" "));
 
 function shortenCouncilText(content, maxWords) {
   const words = String(content || "").trim().split(/\s+/).filter(Boolean);
   return words.length > maxWords ? `${words.slice(0, maxWords).join(" ")}…` : words.join(" ");
 }
 
-function formatCouncilEntries(entries, maxWords = 70) {
-  return entries
-    .map(entry => `### ${entry.model.provider_name} / ${entry.model.display_name}\n${shortenCouncilText(entry.content, maxWords)}`)
-    .join("\n\n");
+function councilTerms(text) {
+  const words = String(text || "").toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+  return new Set(words.filter(word => word.length > 2 && !COUNCIL_STOPWORDS.has(word)));
 }
 
-function councilMessages(round, prompt, participant, transcript) {
-  const ownAnswer = transcript.independent.find(entry => entry.model.id === participant.id);
-  let instruction;
-  let context = `Original question:\n${prompt}`;
-  if (round.key === "independent") {
-    instruction = "Give your independent answer in at most 90 words. Do not refer to other models.";
-  } else if (round.key === "cross_exam") {
-    const peers = transcript.independent.filter(entry => entry.model.id !== participant.id);
-    instruction = "In at most 60 words, point out the most important gap or assumption in the peer answers and ask one concise question.";
-    context += `\n\nPeer answers:\n${formatCouncilEntries(peers, 65)}`;
-  } else if (round.key === "rebuttals") {
-    instruction = "In at most 80 words, address the strongest critique and defend or revise your answer.";
-    context += `\n\nYour initial answer:\n${shortenCouncilText(ownAnswer?.content, 75)}\n\nPeer cross-examinations:\n${formatCouncilEntries(transcript.cross_exam, 45)}`;
-  } else if (round.key === "final_positions") {
-    instruction = "State your final position in at most 80 words, incorporating only the strongest relevant points.";
-    context += `\n\nInitial answers:\n${formatCouncilEntries(transcript.independent, 45)}\n\nCross-examinations:\n${formatCouncilEntries(transcript.cross_exam, 30)}\n\nRebuttals:\n${formatCouncilEntries(transcript.rebuttals, 40)}`;
-  } else if (round.key === "consensus_proposals") {
-    instruction = "Write one useful combined answer in at most 110 words. Keep the strongest supported points and note any important uncertainty.";
-    context += `\n\nFinal positions:\n${formatCouncilEntries(transcript.final_positions, 65)}\n\nKey critiques:\n${formatCouncilEntries(transcript.cross_exam, 25)}\n\nRevisions:\n${formatCouncilEntries(transcript.rebuttals, 30)}`;
-  } else {
-    const proposals = transcript.consensus_proposals;
-    const options = proposals.map((entry, index) =>
-      `P${index + 1} — ${entry.model.provider_name} / ${entry.model.display_name}\n${shortenCouncilText(entry.content, 110)}`,
-    ).join("\n\n");
-    const allowedCodes = proposals.map((entry, index) => `P${index + 1}`);
-    instruction = `Independently vote for the strongest combined answer, not for its author. Choose exactly one allowed proposal ID: ${allowedCodes.join(", ")}. Reply with exactly "VOTE: P<number>" and nothing else.`;
-    context += `\n\nCombined-answer proposals:\n${options}`;
-  }
-  return [{
-    role: "user",
-    content: `You are a peer participant in a six-round AI Council. The first four rounds are peer analysis. In round five, each participant proposes a combined answer; in round six, participants vote on proposals. There is no external judge. ${instruction}\n\n${context}`,
-  }];
+function councilSimilarity(leftText, rightText) {
+  const left = councilTerms(leftText);
+  const right = councilTerms(rightText);
+  if (!left.size || !right.size) return 0;
+  let shared = 0;
+  for (const term of left) if (right.has(term)) shared += 1;
+  return shared / (left.size + right.size - shared);
 }
 
-function councilVoteCode(content, participant, proposals) {
-  const match = String(content).trim().match(/^VOTE:\s*(P\d+)\s*$/i);
-  if (!match) return null;
-  const selectedIndex = Number(match[1].slice(1)) - 1;
-  if (!Number.isInteger(selectedIndex) || selectedIndex < 0 || selectedIndex >= proposals.length) return null;
-  return `P${selectedIndex + 1}`;
-}
-
-function councilConsensus(transcript, expectedVotes) {
-  const proposals = transcript.consensus_proposals || [];
-  if (!proposals.length) return null;
-  const votes = transcript.consensus_votes || [];
-  const counts = proposals.map(() => 0);
-  let validVotes = 0;
-  for (const entry of votes) {
-    const match = String(entry.vote || "").match(/^P(\d+)$/);
-    const index = match ? Number(match[1]) - 1 : -1;
-    if (index >= 0 && index < counts.length) {
-      counts[index] += 1;
-      validVotes += 1;
-    }
-  }
-  const highestCount = Math.max(...counts);
-  const winnerIndex = counts.findIndex(count => count === highestCount);
-  const tied = counts.filter(count => count === highestCount).length > 1;
+function parseCouncilReply(content) {
+  const text = String(content || "").trim();
+  const keyMatch = text.match(/^[\s*_#>-]*KEY[\s*_]*:\s*(.+)$/im);
+  const agreeMatch = text.match(/^[\s*_#>-]*AGREE[\s*_]*:\s*\**\s*(yes|no)\b/im);
+  const body = text.replace(/^[\s*_#>-]*(KEY|AGREE)[\s*_]*:.*$/gim, "").trim() || text;
   return {
-    proposal: proposals[winnerIndex],
-    proposalCode: `P${winnerIndex + 1}`,
-    counts,
-    validVotes,
-    tied,
-    votesComplete: votes.length >= expectedVotes,
-    expectedVotes,
+    body,
+    key: shortenCouncilText(keyMatch ? keyMatch[1].replace(/\*+/g, "") : body, keyMatch ? 40 : 30),
+    agree: agreeMatch ? agreeMatch[1].toLowerCase() === "yes" : null,
   };
 }
 
-function renderCouncilResults(transcript, expectedVotes, promptText) {
+function parseCouncilRatification(content) {
+  const text = String(content || "").trim();
+  if (/^\W*ENDORSE\b/i.test(text)) return { body: text, endorse: true, note: "" };
+  const objection = text.match(/OBJECT\W*([\s\S]*)/i);
+  if (objection) return { body: text, endorse: false, note: shortenCouncilText(objection[1], 30) };
+  return { body: text, endorse: null, note: "" };
+}
+
+function councilEntry(transcript, roundKey, modelId) {
+  return transcript[roundKey].find(entry => entry.model.id === modelId);
+}
+
+function councilPosition(transcript, modelId) {
+  return councilEntry(transcript, "review", modelId) || councilEntry(transcript, "answer", modelId);
+}
+
+function councilPeerLabel(index) {
+  return `Peer ${String.fromCharCode(65 + index)}`;
+}
+
+function councilAnswersAgree(transcript, active) {
+  if (active.length < 2) return true;
+  const keys = active.map(model => councilEntry(transcript, "answer", model.id)?.key);
+  if (keys.some(key => !key)) return false;
+  for (let left = 0; left < keys.length; left += 1) {
+    for (let right = left + 1; right < keys.length; right += 1) {
+      if (councilSimilarity(keys[left], keys[right]) < COUNCIL_AGREEMENT_THRESHOLD) return false;
+    }
+  }
+  return true;
+}
+
+function councilReviewsAgree(transcript, active) {
+  return active.every(model => councilEntry(transcript, "review", model.id)?.agree === true);
+}
+
+// The synthesiser is the medoid: the peer whose final position is closest to
+// everyone else's, so no outside judge or extra selection call is needed.
+function councilMedoid(transcript, active) {
+  let best = active[0];
+  let bestScore = -1;
+  for (const model of active) {
+    const key = councilPosition(transcript, model.id)?.key;
+    if (!key) continue;
+    const others = active
+      .filter(other => other.id !== model.id)
+      .map(other => councilPosition(transcript, other.id)?.key)
+      .filter(Boolean);
+    const score = others.length
+      ? others.reduce((sum, otherKey) => sum + councilSimilarity(key, otherKey), 0) / others.length
+      : 0;
+    if (score > bestScore) {
+      best = model;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+function councilRatifiers(transcript, active) {
+  const synthesis = transcript.synthesis[0];
+  if (!synthesis || transcript.meta.reviewSkipped || councilReviewsAgree(transcript, active)) return [];
+  return active.filter(model => model.id !== synthesis.model.id);
+}
+
+// Which participants still owe a turn in this round. Decisions that skip work
+// are recorded in transcript.meta so a paused Council resumes consistently.
+function councilRoundPlan(roundKey, transcript, active) {
+  const meta = transcript.meta;
+  if (roundKey === "answer") return active;
+  if (roundKey === "review") {
+    if (meta.reviewSkipped === undefined) meta.reviewSkipped = councilAnswersAgree(transcript, active);
+    return meta.reviewSkipped ? [] : active;
+  }
+  if (roundKey === "synthesis") {
+    if (transcript.synthesis.length) return [];
+    let synthesiser = active.find(model => model.id === meta.synthesizerId);
+    if (!synthesiser) {
+      synthesiser = councilMedoid(transcript, active);
+      meta.synthesizerId = synthesiser.id;
+    }
+    return [synthesiser];
+  }
+  return councilRatifiers(transcript, active);
+}
+
+function councilPlannedTotal(transcript, active) {
+  const count = active.length;
+  const review = transcript.meta.reviewSkipped === true ? 0 : count;
+  const reviewsDone = active.every(model => councilEntry(transcript, "review", model.id));
+  const ratify = transcript.meta.reviewSkipped === true ||
+    (reviewsDone && councilReviewsAgree(transcript, active)) ? 0 : Math.max(count - 1, 0);
+  return count + review + 1 + ratify;
+}
+
+function councilCompletedCount(transcript, active) {
+  const activeIds = new Set(active.map(model => model.id));
+  return ["answer", "review", "ratify"].reduce((sum, key) =>
+    sum + transcript[key].filter(entry => activeIds.has(entry.model.id)).length,
+  transcript.synthesis.length);
+}
+
+function councilMessages(roundKey, prompt, participant, transcript, active) {
+  const peers = active.filter(model => model.id !== participant.id);
+  const header = `You are one of ${active.length} peers on an AI Council with no external judge. Be concise and concrete.`;
+  let question = prompt;
+  let context = "";
+  let task;
+  if (roundKey === "answer") {
+    task = 'Answer in at most 120 words. End with one line: "KEY: <your core claims in at most 25 words>".';
+  } else if (roundKey === "review") {
+    const own = councilEntry(transcript, "answer", participant.id);
+    const peerKeys = peers.map((model, index) =>
+      `${councilPeerLabel(index)}: ${councilEntry(transcript, "answer", model.id)?.key || "(no answer)"}`,
+    ).join("\n");
+    context = `Your earlier answer:\n${own?.body || "(none)"}\n\nPeers' key claims:\n${peerKeys}`;
+    task = "In one sentence, name the most important error or gap in the peers' claims or your own. " +
+      "Then give your revised final answer in at most 100 words. End with two lines: " +
+      '"KEY: <revised core claims, at most 25 words>" and "AGREE: yes" if your position now matches ' +
+      'the peers in substance, otherwise "AGREE: no".';
+  } else if (roundKey === "synthesis") {
+    const positions = active.map((model, index) => {
+      const position = councilPosition(transcript, model.id);
+      const stance = position?.agree === false ? " (still disagrees)" : "";
+      return `${councilPeerLabel(index)}${stance}:\n${position?.body || "(no answer)"}`;
+    }).join("\n\n");
+    context = `Peers' final positions:\n${positions}`;
+    task = "Write the Council's final answer in at most 160 words. Merge the strongest supported points, " +
+      "resolve conflicts on the evidence, and briefly state any remaining uncertainty. " +
+      "Do not mention peers or the Council process.";
+  } else {
+    question = shortenCouncilText(prompt, 60);
+    context = `Your position: ${councilPosition(transcript, participant.id)?.key || "(none)"}\n\n` +
+      `Proposed final answer:\n${transcript.synthesis[0]?.body || ""}`;
+    task = 'If the proposed final answer is acceptable, reply exactly "ENDORSE". If it contains an error ' +
+      'or omits something essential, reply "OBJECT: <reason in at most 20 words>". Nothing else.';
+  }
+  return [{
+    role: "user",
+    content: `${header}\n\nQuestion:\n${question}\n\n${context ? `${context}\n\n` : ""}Task: ${task}`,
+  }];
+}
+
+function councilOutcome(transcript, active) {
+  const synthesis = transcript.synthesis[0];
+  if (!synthesis) return null;
+  const ratifiers = councilRatifiers(transcript, active);
+  const ballots = ratifiers.map(model => councilEntry(transcript, "ratify", model.id)).filter(Boolean);
+  return {
+    synthesis,
+    ratifierCount: ratifiers.length,
+    complete: ballots.length === ratifiers.length,
+    endorsements: ballots.filter(ballot => ballot.endorse === true).length,
+    objections: ballots.filter(ballot => ballot.endorse === false),
+    abstentions: ballots.filter(ballot => ballot.endorse === null).length,
+  };
+}
+
+function councilOutcomeLabel(outcome, transcript) {
+  if (outcome.ratifierCount === 0) {
+    return transcript.meta.reviewSkipped
+      ? "Unanimous · answers agreed from the start, review and ratification skipped"
+      : "Unanimous · every peer agreed after review, ratification skipped";
+  }
+  if (!outcome.objections.length && !outcome.abstentions) {
+    return `Endorsed by all ${outcome.ratifierCount} other peer${outcome.ratifierCount === 1 ? "" : "s"}`;
+  }
+  const parts = [`${outcome.endorsements}/${outcome.ratifierCount} endorsed`];
+  if (outcome.objections.length) {
+    parts.push(`${outcome.objections.length} objection${outcome.objections.length === 1 ? "" : "s"}`);
+  }
+  if (outcome.abstentions) parts.push(`${outcome.abstentions} unclear`);
+  return parts.join(" · ");
+}
+
+function councilBubble(className, speakerText, labelText, bodyText, noteText = "") {
+  const bubble = document.createElement("article");
+  bubble.className = `council-chat-bubble ${className}`;
+  const header = document.createElement("div");
+  header.className = "council-chat-header";
+  const speaker = document.createElement("strong");
+  speaker.textContent = speakerText;
+  const label = document.createElement("small");
+  label.textContent = labelText;
+  header.append(speaker, label);
+  const content = document.createElement("p");
+  content.className = "council-chat-content";
+  content.textContent = bodyText;
+  bubble.append(header, content);
+  if (noteText) {
+    const note = document.createElement("p");
+    note.className = "helper-text";
+    note.textContent = noteText;
+    bubble.append(note);
+  }
+  return bubble;
+}
+
+function renderCouncilResults(transcript, active, promptText) {
   const root = $("#council-results");
   const councilView = $("#council-view");
   const followLatest = councilView.scrollHeight - councilView.scrollTop - councilView.clientHeight < 120;
   root.replaceChildren();
-  const consensus = councilConsensus(transcript, expectedVotes);
-  if (consensus?.votesComplete) {
+  const outcome = councilOutcome(transcript, active);
+  const finished = outcome?.complete;
+  if (finished) {
     const section = document.createElement("section");
     section.className = "round-card council-consensus";
     const status = document.createElement("p");
     status.className = "eyebrow council-consensus-winner";
+    status.textContent = councilOutcomeLabel(outcome, transcript);
     const heading = document.createElement("h3");
     heading.textContent = "Final Council answer";
     const result = document.createElement("p");
     result.className = "council-consensus-result";
-    result.textContent = consensus.proposal.content;
+    result.textContent = outcome.synthesis.body;
     const tally = document.createElement("p");
     tally.className = "council-consensus-tally";
-    const winningVotes = consensus.counts[Number(consensus.proposalCode.slice(1)) - 1];
-    if (consensus.validVotes === 0) {
-      status.textContent = "No valid votes — provisional answer";
-      tally.textContent = `All ${consensus.expectedVotes} participants responded, but none returned a valid proposal vote. Showing ${consensus.proposalCode} provisionally.`;
-    } else if (consensus.tied) {
-      status.textContent = `Vote tied — no unique winner · ${consensus.proposalCode} shown provisionally`;
-      tally.textContent = `Tie (${consensus.counts.join("–")}, ${consensus.validVotes} valid votes). The Council did not reach agreement on one proposal.`;
-    } else {
-      status.textContent = `Winner · ${consensus.proposalCode} · ${winningVotes} vote${winningVotes === 1 ? "" : "s"}`;
-      tally.textContent = `Selected from ${transcript.consensus_proposals.length} combined-answer proposals by ${consensus.validVotes} valid participant vote${consensus.validVotes === 1 ? "" : "s"}.`;
-    }
+    tally.textContent = `Synthesised by ${outcome.synthesis.model.provider_name} · ` +
+      `${outcome.synthesis.model.display_name}, the peer whose position was closest to the others.` +
+      outcome.objections.map(ballot => `\nObjection from ${ballot.model.display_name}: ${ballot.note}`).join("");
     section.append(status, heading, result, tally);
     root.append(section);
   }
   const timeline = document.createElement("section");
   timeline.className = "council-chat-timeline";
   if (promptText) {
-    const userBubble = document.createElement("article");
-    userBubble.className = "council-chat-bubble council-chat-bubble-user";
-    const header = document.createElement("div");
-    header.className = "council-chat-header";
-    const speaker = document.createElement("strong");
-    speaker.textContent = "You";
-    const roundLabel = document.createElement("small");
-    roundLabel.textContent = "Council question";
-    header.append(speaker, roundLabel);
-    const content = document.createElement("p");
-    content.className = "council-chat-content";
-    content.textContent = promptText;
-    userBubble.append(header, content);
-    timeline.append(userBubble);
+    timeline.append(councilBubble("council-chat-bubble-user", "You", "Council question", promptText));
   }
   for (const round of COUNCIL_ROUNDS) {
     const entries = transcript[round.key];
+    if (round.key === "review" && transcript.meta.reviewSkipped && transcript.answer.length) {
+      const skipped = document.createElement("p");
+      skipped.className = "council-chat-divider";
+      skipped.textContent = `${round.title} · skipped, the independent answers already agreed`;
+      timeline.append(skipped);
+      continue;
+    }
     if (!entries.length) continue;
     const divider = document.createElement("p");
     divider.className = "council-chat-divider";
@@ -785,73 +1010,56 @@ function renderCouncilResults(transcript, expectedVotes, promptText) {
         modelState.models.findIndex(model => model.id === entry.model.id),
         0,
       );
-      const bubble = document.createElement("article");
-      bubble.className = `council-chat-bubble council-chat-bubble-${participantIndex % 5}`;
-      const header = document.createElement("div");
-      header.className = "council-chat-header";
-      const speaker = document.createElement("strong");
-      speaker.textContent = `${entry.model.provider_name} · ${entry.model.display_name}`;
-      const roundLabel = document.createElement("small");
-      roundLabel.textContent = round.title;
-      header.append(speaker, roundLabel);
-      const content = document.createElement("p");
-      content.className = "council-chat-content";
-      content.textContent = round.key === "consensus_votes"
-        ? entry.vote ? `Voted for ${entry.vote}` : "Abstained (no valid proposal vote)"
-        : entry.content;
-      bubble.append(header, content);
-      timeline.append(bubble);
+      let body = entry.body;
+      let note = entry.key && round.key !== "synthesis" ? `Key: ${entry.key}` : "";
+      if (round.key === "ratify") {
+        body = entry.endorse === true ? "Endorsed the proposed answer"
+          : entry.endorse === false ? `Objected: ${entry.note}`
+            : "Unclear reply (counted as neither endorsement nor objection)";
+        note = "";
+      }
+      if (round.key === "review" && entry.agree !== null) {
+        note += `${note ? " · " : ""}${entry.agree ? "Agrees with peers" : "Still disagrees"}`;
+      }
+      timeline.append(councilBubble(
+        `council-chat-bubble-${participantIndex % 5}`,
+        `${entry.model.provider_name} · ${entry.model.display_name}`,
+        round.title,
+        body,
+        note,
+      ));
     }
   }
-  if (consensus?.votesComplete) {
+  if (finished) {
     const decisionDivider = document.createElement("p");
     decisionDivider.className = "council-chat-divider";
     decisionDivider.textContent = "Council decision";
-    const finalBubble = document.createElement("article");
-    finalBubble.className = "council-chat-bubble council-chat-bubble-final";
-    const header = document.createElement("div");
-    header.className = "council-chat-header";
-    const speaker = document.createElement("strong");
-    speaker.textContent = "Council · Final answer";
-    const resultLabel = document.createElement("small");
-    const winningVotes = consensus.counts[Number(consensus.proposalCode.slice(1)) - 1];
-    resultLabel.textContent = consensus.validVotes === 0
-      ? `Provisional · ${consensus.proposalCode} · no valid votes`
-      : consensus.tied
-        ? `Provisional · ${consensus.proposalCode} · tied vote`
-        : `Winner · ${consensus.proposalCode} · ${winningVotes} vote${winningVotes === 1 ? "" : "s"}`;
-    header.append(speaker, resultLabel);
-    const content = document.createElement("p");
-    content.className = "council-chat-content";
-    content.textContent = consensus.proposal.content;
-    finalBubble.append(header, content);
-    timeline.append(decisionDivider, finalBubble);
+    timeline.append(decisionDivider, councilBubble(
+      "council-chat-bubble-final",
+      "Council · Final answer",
+      councilOutcomeLabel(outcome, transcript),
+      outcome.synthesis.body,
+    ));
   }
   if (timeline.childElementCount) root.append(timeline);
   if (followLatest) councilView.scrollTop = councilView.scrollHeight;
 }
 
-function updateCouncilProgress(roundIndex, participantIndex, participantCount, completed, total, statusText) {
-  const round = COUNCIL_ROUNDS[roundIndex];
+function updateCouncilProgress(round, transcript, active, statusText) {
+  const completed = councilCompletedCount(transcript, active);
+  const total = Math.max(councilPlannedTotal(transcript, active), completed);
   $("#council-progress-label").textContent = round.title;
   $("#council-progress-count").textContent = `${completed}/${total} responses`;
   $("#council-progress-bar").style.width = `${total ? Math.round((completed / total) * 100) : 0}%`;
-  $("#council-status").textContent =
-    `${statusText} · participant ${participantIndex + 1} of ${participantCount}`;
+  $("#council-status").textContent = statusText;
 }
 
-function hasCouncilEntry(transcript, roundIndex, modelId) {
-  return transcript[COUNCIL_ROUNDS[roundIndex].key]
-    .some(entry => entry.model.id === modelId);
-}
-
-function councilResponseCount(transcript, participants, skippedModelIds) {
-  const activeIds = new Set(participants
-    .filter(model => !skippedModelIds.has(model.id))
-    .map(model => model.id));
-  return COUNCIL_ROUNDS.reduce((count, round) =>
-    count + transcript[round.key].filter(entry => activeIds.has(entry.model.id)).length,
-  0);
+async function runWithConcurrency(items, limit, worker) {
+  const queue = [...items];
+  const runners = Array.from({ length: Math.min(limit, queue.length) }, async () => {
+    while (queue.length) await worker(queue.shift());
+  });
+  await Promise.all(runners);
 }
 
 function replacementOptionsHelp() {
@@ -947,14 +1155,14 @@ function showCouncilFailure(failure) {
 }
 
 function newCouncilTranscript() {
-  return Object.fromEntries(COUNCIL_ROUNDS.map(round => [round.key, []]));
+  return { ...Object.fromEntries(COUNCIL_ROUNDS.map(round => [round.key, []])), meta: {} };
 }
 
 async function confirmCouncilParticipants(participants, approvedIds = new Set()) {
   const approved = new Set(approvedIds);
   for (const model of participants) {
     if (model.billing_status === "free" || approved.has(model.id)) continue;
-    if (!confirmModelBilling(model, `Council may use this participant for up to ${COUNCIL_ROUNDS.length} rounds`)) {
+    if (!confirmModelBilling(model, "Council may send this participant up to 3 short requests")) {
       return null;
     }
     approved.add(model.id);
@@ -962,13 +1170,15 @@ async function confirmCouncilParticipants(participants, approvedIds = new Set())
   return approved;
 }
 
+// Runs every round in order. Turns already in the transcript are never
+// repeated, so resuming after a failure (or with a replacement model) only
+// requests what is missing; a replacement catches up on earlier rounds first.
 async function runCouncil(prompt, participants, existingApprovals = new Set(), resume = null) {
   const transcript = resume?.transcript || newCouncilTranscript();
+  transcript.meta ||= {};
   const skippedModelIds = new Set(resume?.skipModelIds || []);
-  const approved = await confirmCouncilParticipants(
-    participants.filter(model => !skippedModelIds.has(model.id)),
-    existingApprovals,
-  );
+  const active = participants.filter(model => !skippedModelIds.has(model.id));
+  const approved = await confirmCouncilParticipants(active, existingApprovals);
   if (!approved) {
     const progress = $("#council-progress");
     progress.hidden = false;
@@ -986,19 +1196,12 @@ async function runCouncil(prompt, participants, existingApprovals = new Set(), r
   modelState.councilFailure = null;
   progress.hidden = false;
   $("#council-progress-bar").style.width = "0%";
-  const total = participants.filter(model => !skippedModelIds.has(model.id)).length * COUNCIL_ROUNDS.length;
-  let completed = councilResponseCount(transcript, participants, skippedModelIds);
-  const expectedVotes = participants.filter(model => !skippedModelIds.has(model.id)).length;
-  renderCouncilResults(transcript, expectedVotes, prompt);
+  renderCouncilResults(transcript, active, prompt);
   updateParticipantCount();
-  const requestTurn = async (targetRoundIndex, participant, participantIndex, statusText) => {
-    const round = COUNCIL_ROUNDS[targetRoundIndex];
-    updateCouncilProgress(
-      targetRoundIndex, participantIndex, participants.length, completed, total, statusText,
-    );
+  const requestTurn = async (round, participant) => {
     const result = await requestModelCompletion(
       participant,
-      councilMessages(round, prompt, participant, transcript),
+      councilMessages(round.key, prompt, participant, transcript, active),
       approved.has(participant.id),
       COUNCIL_MAX_TOKENS[round.key],
     );
@@ -1007,76 +1210,54 @@ async function runCouncil(prompt, participants, existingApprovals = new Set(), r
       saveModelCheck(participant, 0, false);
       throw new Error("The model returned an empty response.");
     }
-    const entry = { model: participant, content };
-    if (round.key === "consensus_votes") {
-      entry.vote = councilVoteCode(content, participant, transcript.consensus_proposals);
-    }
-    transcript[round.key].push(entry);
-    completed += 1;
-    renderCouncilResults(transcript, expectedVotes, prompt);
-    updateCouncilProgress(
-      targetRoundIndex, participantIndex, participants.length, completed, total,
-      `${participant.display_name} completed`,
-    );
+    const parsed = round.key === "ratify" ? parseCouncilRatification(content) : parseCouncilReply(content);
+    transcript[round.key].push({ model: participant, content, ...parsed });
+    renderCouncilResults(transcript, active, prompt);
+    updateCouncilProgress(round, transcript, active, `${participant.display_name} completed`);
   };
-  const pauseOnFailure = (error, failedModel, failedRoundIndex, resumeRoundIndex, participantIndex) => {
-    showCouncilFailure({
-      prompt,
-      participants,
-      transcript,
-      failedModel,
-      round: COUNCIL_ROUNDS[failedRoundIndex],
-      error: error.message,
-      errorKind: error.data?.kind,
-      approvedIds: approved,
-      skipModelIds: [...skippedModelIds],
-      resumeRoundIndex,
-      resumeParticipantIndex: participantIndex,
-    });
-    renderCouncilParticipants();
-    $("#council-status").textContent =
-      "Council paused. Existing answers are preserved; completed turns will not be repeated.";
-    $("#council-view").scrollTop = $("#council-view").scrollHeight;
-    loadUsage();
-  };
-  const firstRound = resume?.roundIndex || 0;
   try {
-    for (let roundIndex = firstRound; roundIndex < COUNCIL_ROUNDS.length; roundIndex += 1) {
-      const firstParticipant = roundIndex === firstRound ? (resume?.participantIndex || 0) : 0;
-      for (let participantIndex = firstParticipant; participantIndex < participants.length; participantIndex += 1) {
-        const participant = participants[participantIndex];
-        if (skippedModelIds.has(participant.id) ||
-            hasCouncilEntry(transcript, roundIndex, participant.id)) continue;
-        if (resume?.catchUpModelId === participant.id && roundIndex === firstRound) {
-          let catchUpFailed = false;
-          for (let catchUpRound = 0; catchUpRound < roundIndex; catchUpRound += 1) {
-            if (hasCouncilEntry(transcript, catchUpRound, participant.id)) continue;
-            try {
-              await requestTurn(
-                catchUpRound, participant, participantIndex,
-                `Catching up ${participant.display_name}`,
-              );
-            } catch (error) {
-              pauseOnFailure(error, participant, catchUpRound, roundIndex, participantIndex);
-              catchUpFailed = true;
-              break;
-            }
-          }
-          if (catchUpFailed) return;
-        }
+    for (const round of COUNCIL_ROUNDS) {
+      const pending = councilRoundPlan(round.key, transcript, active)
+        .filter(model => !councilEntry(transcript, round.key, model.id));
+      if (!pending.length) continue;
+      updateCouncilProgress(
+        round, transcript, active,
+        `Waiting for ${pending.map(model => model.display_name).join(", ")}`,
+      );
+      const failures = [];
+      await runWithConcurrency(pending, COUNCIL_CONCURRENCY, async participant => {
         try {
-          await requestTurn(
-            roundIndex, participant, participantIndex, `Waiting for ${participant.display_name}`,
-          );
+          await requestTurn(round, participant);
         } catch (error) {
-          pauseOnFailure(error, participant, roundIndex, roundIndex, participantIndex);
-          return;
+          failures.push({ error, participant });
         }
+      });
+      if (failures.length) {
+        const [{ error, participant }] = failures;
+        showCouncilFailure({
+          prompt,
+          participants,
+          transcript,
+          failedModel: participant,
+          round,
+          error: error.message,
+          errorKind: error.data?.kind,
+          approvedIds: approved,
+          skipModelIds: [...skippedModelIds],
+        });
+        renderCouncilParticipants();
+        $("#council-status").textContent =
+          "Council paused. Existing answers are preserved; completed turns will not be repeated.";
+        $("#council-view").scrollTop = $("#council-view").scrollHeight;
+        loadUsage();
+        return;
       }
     }
-    $("#council-status").textContent = skippedModelIds.size
-      ? "The remaining participants completed their turns. All completed answers were preserved; no external judge was used."
-      : "All six rounds are complete. The combined answer is selected by participant vote; no external judge was used.";
+    const saved = active.length * 6 - councilCompletedCount(transcript, active);
+    $("#council-status").textContent =
+      `Council complete in ${councilCompletedCount(transcript, active)} requests` +
+      `${saved > 0 ? ` (${saved} fewer than a fixed six-round debate)` : ""}. No external judge was used.`;
+    $("#council-progress-bar").style.width = "100%";
     loadUsage();
   } finally {
     modelState.councilRunning = false;
@@ -1101,10 +1282,7 @@ async function replaceCouncilFailureAndContinue() {
   if (replacement.billing_status !== "free") approvals.add(replacement.id);
   await runCouncil(failure.prompt, participants, approvals, {
     transcript: failure.transcript,
-    roundIndex: failure.resumeRoundIndex,
-    participantIndex: failure.resumeParticipantIndex,
     skipModelIds: failure.skipModelIds,
-    catchUpModelId: replacement.id,
   });
 }
 
@@ -1167,8 +1345,6 @@ async function continueCouncilWithoutFailure() {
   }
   await runCouncil(failure.prompt, failure.participants, new Set(failure.approvedIds), {
     transcript: failure.transcript,
-    roundIndex: failure.resumeRoundIndex,
-    participantIndex: failure.resumeParticipantIndex + 1,
     skipModelIds: [...skippedModelIds],
   });
 }
@@ -1572,8 +1748,24 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
   const chatForm = $("#chat-form");
+  const chatInput = $("#chat-input");
+  if (chatForm && chatInput) chatInput.addEventListener("keydown", event => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      chatForm.requestSubmit();
+    }
+  });
+  const setChatBusy = busy => {
+    modelState.chatBusy = busy;
+    const button = chatForm?.querySelector('button[type="submit"]');
+    if (button) {
+      button.disabled = busy;
+      button.textContent = busy ? "Thinking…" : "Send ↑";
+    }
+  };
   if (chatForm) chatForm.addEventListener("submit", async event => {
     event.preventDefault();
+    if (modelState.chatBusy) return;
     const input = $("#chat-input");
     const selectedId = $("#model-select").value;
     const text = input.value.trim();
@@ -1603,12 +1795,14 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     appendChatMessage("user", text);
     input.value = "";
+    setChatBusy(true);
     try {
       const messages = [...modelState.conversation, { role: "user", content: text }];
+      const payload = compactChatHistory(messages);
       let result;
       let usedModel;
       if (selectedId === AUTO_BEST_MODEL_ID) {
-        const completed = await completeWithCurrentBest(messages);
+        const completed = await completeWithCurrentBest(payload);
         result = completed.result;
         usedModel = completed.model;
       } else {
@@ -1616,7 +1810,7 @@ document.addEventListener("DOMContentLoaded", () => {
         try {
           result = await requestModelCompletion(
             selectedModel,
-            messages,
+            payload,
             selectedModel.billing_status !== "free",
           );
         } catch (error) {
@@ -1641,7 +1835,7 @@ document.addEventListener("DOMContentLoaded", () => {
           usedModel = modelState.models.find(model => model.id === alternatives[selected].id) || alternatives[selected];
           const acknowledged = confirmModelBilling(usedModel, "Personal provider fallback");
           if (usedModel.billing_status !== "free" && !acknowledged) return;
-          result = await requestModelCompletion(usedModel, messages, acknowledged);
+          result = await requestModelCompletion(usedModel, payload, acknowledged);
         }
       }
       const answer = result.content || "The model returned an empty response.";
@@ -1654,6 +1848,8 @@ document.addEventListener("DOMContentLoaded", () => {
     } catch (error) {
       appendChatMessage("assistant", `Error: ${error.message}`);
       loadUsage();
+    } finally {
+      setChatBusy(false);
     }
   });
 });

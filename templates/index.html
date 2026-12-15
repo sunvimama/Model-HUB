@@ -66,7 +66,7 @@
     <section class="chat-panel workspace-panel">
       <div class="mode-switch" role="tablist" aria-label="Workspace mode">
         <button type="button" class="mode-tab active" data-mode="chat" role="tab" aria-selected="true">Chat</button>
-        <button type="button" class="mode-tab" data-mode="council" role="tab" aria-selected="false">Council <span class="tab-count">6 rounds</span></button>
+        <button type="button" class="mode-tab" data-mode="council" role="tab" aria-selected="false">Council <span class="tab-count">adaptive</span></button>
         <button type="button" class="mode-tab" data-mode="image" role="tab" aria-selected="false">Image</button>
         <button type="button" class="mode-tab" data-mode="video" role="tab" aria-selected="false">Video</button>
       </div>
@@ -87,8 +87,8 @@
           <form id="council-form" class="council-form">
             <div class="council-intro">
               <p class="eyebrow">PEER-TO-PEER REVIEW</p>
-              <h2>Six rounds. Peer-built consensus.</h2>
-              <p>Models answer independently, examine and rebut one another, state final positions, draft a combined answer, then vote for the strongest synthesis. No external judge decides the result.</p>
+              <h2>Adaptive debate. Peer-built consensus.</h2>
+              <p>Models answer independently, review each other&rsquo;s key claims and revise, then the peer closest to the group&rsquo;s view writes a synthesis the others endorse or object to. Rounds the models no longer need, because they already agree, are skipped. No external judge decides the result.</p>
             </div>
             <label for="council-prompt">What should the Council discuss?</label>
             <textarea id="council-prompt" rows="3" maxlength="8000" placeholder="Ask a question for the models to discuss…" required></textarea>
@@ -114,7 +114,7 @@
               </details>
             </div>
             <div class="council-form-footer">
-              <p id="council-cost-note" class="helper-text">Each Council run can make up to six requests per participant. Paid/unknown models require confirmation.</p>
+              <p id="council-cost-note" class="helper-text">Each Council run makes at most three short requests per participant. Paid/unknown models require confirmation.</p>
               <button type="submit" id="run-council">Start Council <span aria-hidden="true">→</span></button>
             </div>
           </form>
