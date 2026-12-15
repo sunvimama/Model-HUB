@@ -56,6 +56,13 @@ def register(client, email):
     }, follow_redirects=True)
 
 
+def mark_email_verified(app, email):
+    with app.app_context():
+        user = User.query.filter(db.func.lower(User.email) == email.lower()).one()
+        user.email_verified = True
+        db.session.commit()
+
+
 def post_json(client, path, payload):
     return client.post(path, json=payload, headers={"X-CSRF-Token": csrf(client)})
 
@@ -199,6 +206,10 @@ def test_non_owner_cannot_generate_with_app_shared_paid_media_models(
     assert calls == []
 
     app.config["APP_OWNER_EMAIL"] = "MEDIA-ONE@example.test"
+    unverified_owner = post_json(client, "/api/media/generate", payload)
+    assert unverified_owner.status_code == 402
+    assert calls == []
+    mark_email_verified(app, "media-one@example.test")
     owner_result = post_json(client, "/api/media/generate", payload)
     assert owner_result.status_code == 200
     assert calls == ["A test image"]

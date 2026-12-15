@@ -52,6 +52,13 @@ def register(client, email):
     }, follow_redirects=True)
 
 
+def mark_email_verified(app, email):
+    with app.app_context():
+        user = User.query.filter(db.func.lower(User.email) == email.lower()).one()
+        user.email_verified = True
+        db.session.commit()
+
+
 def post_json(client, path, payload):
     return client.post(
         path,
@@ -362,6 +369,7 @@ def test_paid_or_unknown_shared_models_require_request_confirmation(client, monk
     monkeypatch.setenv("GROQ_API_KEY", "server-secret")
     monkeypatch.setenv("GROQ_BILLING_STATUS", "unknown")
     client.application.config["APP_OWNER_EMAIL"] = "one@example.test"
+    mark_email_verified(client.application, "one@example.test")
     from providers.shared import SharedProviders
     monkeypatch.setattr(SharedProviders, "adapter", lambda self, provider_id: FakeAdapter())
     model_id = "shared:groq:test/model"
@@ -412,6 +420,7 @@ def test_app_owner_can_use_shared_paid_models_and_payment_page_has_no_checkout(
             return {"content": "Owner answer", "usage": {}}
 
     app.config["APP_OWNER_EMAIL"] = "ONE@example.test"
+    mark_email_verified(app, "one@example.test")
     monkeypatch.setenv("GROQ_API_KEY", "server-secret")
     monkeypatch.setenv("GROQ_BILLING_STATUS", "paid")
     monkeypatch.setattr(SharedProviders, "adapter", lambda self, provider_id: FakeAdapter())
