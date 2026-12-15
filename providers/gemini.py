@@ -1,5 +1,6 @@
 from .adapters import ProviderAdapter, ProviderRequestError, parse_retry_after
 from .security import SafeSession, read_json_response, validate_base_url
+from .streaming import check_stream_response, sse_json_events
 
 
 class GeminiCompatibleAdapter(ProviderAdapter):
@@ -70,7 +71,7 @@ class GeminiCompatibleAdapter(ProviderAdapter):
             parts.append({"inlineData": {"mimeType": media_type, "data": image_data}})
         return parts
 
-    def chat_completion(self, messages, model_id=None, stream=False, max_tokens=None):
+    def _payload(self, messages, max_tokens):
         contents = []
         for message in messages:
             if message["role"] == "system":
@@ -82,6 +83,32 @@ class GeminiCompatibleAdapter(ProviderAdapter):
         payload = {"contents": contents}
         if max_tokens is not None:
             payload["generationConfig"] = {"maxOutputTokens": max_tokens}
+        return payload
+
+    def open_stream(self, messages, model_id=None, max_tokens=None):
+        response = SafeSession(self.app).post(
+            f"{self.base_url}/models/{model_id}:streamGenerateContent?alt=sse",
+            headers={"Content-Type": "application/json", "Accept": "text/event-stream", "x-goog-api-key": self.api_key, **self.headers},
+            json=self._payload(messages, max_tokens),
+        )
+        check_stream_response(response)
+        return self._stream_events(response)
+
+    def _stream_events(self, response):
+        usage = {}
+        for event in sse_json_events(response, self.max_bytes):
+            usage = event.get("usageMetadata") or usage
+            for candidate in event.get("candidates") or []:
+                for part in (candidate.get("content") or {}).get("parts") or []:
+                    if part.get("text"):
+                        yield "delta", part["text"]
+        yield "usage", {
+            "input_tokens": usage.get("promptTokenCount"),
+            "output_tokens": usage.get("candidatesTokenCount"),
+        }
+
+    def chat_completion(self, messages, model_id=None, stream=False, max_tokens=None):
+        payload = self._payload(messages, max_tokens)
         response = SafeSession(self.app).post(
             f"{self.base_url}/models/{model_id}:generateContent",
             headers={"Content-Type": "application/json", "Accept": "application/json", "x-goog-api-key": self.api_key, **self.headers},

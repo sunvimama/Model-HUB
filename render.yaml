@@ -37,6 +37,23 @@ services:
           property: connectionString
       - key: APP_OWNER_EMAIL
         value: ""
+      - key: GUNICORN_THREADS
+        value: "16"
+      # Shared providers. Keys are secrets entered in the Render dashboard;
+      # billing labels decide which models every account may use (only
+      # "free" models are offered to accounts other than the owner).
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_BILLING_STATUS
+        value: free
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_BILLING_STATUS
+        value: free
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: OPENROUTER_BILLING_STATUS
+        value: unknown
 
   - type: keyvalue
     name: model-hub-ratelimit

@@ -15,11 +15,15 @@ const COUNCIL_CONCURRENCY = 4;
 // review round is skipped only when independent answers clearly coincide.
 const COUNCIL_AGREEMENT_THRESHOLD = 0.55;
 const AVAILABILITY_CHECK_MAX_TOKENS = 16;
-const RECOMMENDED_MODELS = [
-  "nvidia/nemotron-3-ultra-550b-a55b:free",
-  "google/gemma-4-31b-it:free",
-  "meta/muse-ember-1.1:free",
+// Current Best defaults favour shared free models with generous rate limits.
+const RECOMMENDED_MODEL_PATTERNS = [
+  { provider: "groq", pattern: /llama-3\.3-70b/i },
+  { provider: "gemini", pattern: /^gemini-2\.5-flash$/i },
+  { provider: "groq", pattern: /gpt-oss-120b/i },
+  { provider: "gemini", pattern: /^gemini-2\.0-flash$/i },
+  { provider: "groq", pattern: /llama-3\.1-8b-instant/i },
 ];
+const MODELS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const workspace = $("#chat-app");
 const userId = workspace?.dataset.userId || "anonymous";
 const modelState = {
@@ -178,13 +182,22 @@ async function api(path, options = {}) {
       ...(options.headers || {}),
     },
   });
+  if (!response.ok) throw await apiError(response);
+  try {
+    return await response.json();
+  } catch {
+    return {};
+  }
+}
+
+async function apiError(response) {
   let data = {};
   try {
     data = await response.json();
   } catch {
     data = {};
   }
-  if (!response.ok) {
+  {
     const fallback = {
       413: "That request is too large. Remove attachments or shorten the conversation.",
       429: "Too many requests. Wait a moment and try again.",
@@ -193,9 +206,61 @@ async function api(path, options = {}) {
     };
     const error = new Error(data.error || fallback[response.status] || `Request failed (${response.status})`);
     error.data = data;
+    return error;
+  }
+}
+
+// Streams a reply from /api/chat/stream (newline-delimited JSON events),
+// calling onDelta with the text so far. A provider failure mid-reply keeps the
+// partial text and reports it as `interrupted`.
+async function streamChat(body, onDelta) {
+  const response = await fetch("/api/chat/stream", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-CSRF-Token": $('meta[name="csrf-token"]')?.content || "",
+    },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw await apiError(response);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let content = "";
+  let usage = null;
+  let interrupted = null;
+  const handle = line => {
+    if (!line.trim()) return;
+    let event;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (event.type === "delta") {
+      content += event.text;
+      onDelta(content);
+    } else if (event.type === "done") {
+      usage = event.usage;
+    } else if (event.type === "error") {
+      interrupted = event.error;
+    }
+  };
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop();
+    lines.forEach(handle);
+  }
+  handle(buffer + decoder.decode());
+  if (!content && interrupted) {
+    const error = new Error(interrupted);
+    error.data = { kind: "provider_error" };
     throw error;
   }
-  return data;
+  return { content, usage, interrupted };
 }
 
 function openProviderDialog() {
@@ -260,12 +325,32 @@ function renderModelOptions() {
   if (filter === "free") visibleModels = visibleModels.filter(model => model.billing_status === "free");
   if (filter === "paid") visibleModels = visibleModels.filter(model => model.billing_status === "paid");
 
-  select.replaceChildren(new Option("Current Best — fastest checked model", AUTO_BEST_MODEL_ID));
+  select.replaceChildren(new Option("✦ Current Best — fastest checked model", AUTO_BEST_MODEL_ID));
+  const groups = new Map();
   for (const model of visibleModels) {
-    const option = new Option(modelLabel(model), model.id);
-    option.dataset.billing = model.billing_status;
-    option.dataset.source = model.source;
-    select.add(option);
+    const key = model.source === "custom" ? `${model.provider_name} (yours)` : model.provider_name;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(model);
+  }
+  for (const [name, models] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
+    const group = document.createElement("optgroup");
+    group.label = `${name} · ${models.length}`;
+    for (const model of models.sort((a, b) => a.display_name.localeCompare(b.display_name))) {
+      const suffix = model.billing_status === "free" ? "" : ` · ${model.billing_status}`;
+      const option = new Option(`${model.display_name}${suffix}`, model.id);
+      option.dataset.billing = model.billing_status;
+      option.dataset.source = model.source;
+      group.append(option);
+    }
+    select.append(group);
+  }
+  if (!visibleModels.length) {
+    const empty = new Option(
+      modelState.models.length ? "No models match this filter" : "No models available yet — see Models panel",
+      "",
+    );
+    empty.disabled = true;
+    select.add(empty);
   }
   if ([...select.options].some(option => option.value === previous)) {
     select.value = previous;
@@ -291,6 +376,10 @@ function renderCandidateSelect(select, preferenceName, defaults) {
 
 function preferredModelIds(preferenceName, candidates, defaults, availableIds) {
   let selectedIds = readPreference(preferenceName, null);
+  // A saved choice whose models have all disappeared falls back to the defaults.
+  if (Array.isArray(selectedIds) && selectedIds.length && !selectedIds.some(id => availableIds.has(id))) {
+    selectedIds = null;
+  }
   if (!Array.isArray(selectedIds)) {
     selectedIds = defaults;
     if (!selectedIds.length) {
@@ -303,10 +392,23 @@ function preferredModelIds(preferenceName, candidates, defaults, availableIds) {
   return selectedIds.filter(id => availableIds.has(id)).slice(0, MAX_BEST_CANDIDATES);
 }
 
+function recommendedModelIds() {
+  const free = modelState.models.filter(model => isTextChatModel(model) && model.billing_status === "free");
+  const picked = [];
+  for (const { provider, pattern } of RECOMMENDED_MODEL_PATTERNS) {
+    const match = free.find(model => model.provider_id === provider && pattern.test(model.model_id));
+    if (match && !picked.includes(match.id)) picked.push(match.id);
+    if (picked.length === 3) return picked;
+  }
+  for (const model of free) {
+    if (picked.length === 3) break;
+    if (["groq", "gemini"].includes(model.provider_id) && !picked.includes(model.id)) picked.push(model.id);
+  }
+  return picked;
+}
+
 function renderBestCandidates() {
-  renderCandidateSelect($("#best-candidates"), "best-candidates", RECOMMENDED_MODELS.map(
-    modelId => modelState.models.find(model => model.model_id === modelId)?.id,
-  ).filter(Boolean));
+  renderCandidateSelect($("#best-candidates"), "best-candidates", recommendedModelIds());
   updateBestStatus();
 }
 
@@ -393,10 +495,7 @@ function filterCouncilModels() {
   });
 }
 
-async function loadModels() {
-  if (!$("#model-select")) return;
-  try {
-    const result = await api("/api/models");
+function applyModelList(result) {
     const loaded = (result.models || []).filter(model => model.source !== "automatic");
     // App-provided paid/unknown models are owner-only; listing them for other
     // accounts only leads to a payment page, so they are not offered at all.
@@ -410,14 +509,39 @@ async function loadModels() {
       const hidden = modelState.hiddenModelCount
         ? `${modelState.hiddenModelCount} paid app models are reserved for the site owner; add your own provider key to use paid models.`
         : "";
+      const none = modelState.models.length ? "" :
+        "No models are available. The site has no shared provider keys configured yet; you can add your own key under My providers.";
       status.textContent = [
         ...(result.provider_errors || []).map(error => `${error.provider}: ${error.message}`),
         hidden,
+        none,
       ].filter(Boolean).join(" ");
     }
+}
+
+async function loadModels() {
+  if (!$("#model-select")) return;
+  const cached = readPreference("models-cache", null);
+  if (cached?.result && Date.now() - cached.savedAt < MODELS_CACHE_TTL_MS) applyModelList(cached.result);
+  try {
+    const result = await api("/api/models");
+    applyModelList(result);
+    savePreference("models-cache", { savedAt: Date.now(), result });
   } catch (error) {
     const status = $("#model-status");
     if (status) status.textContent = `Could not load models: ${error.message}`;
+    if (!modelState.models.length) {
+      const select = $("#model-select");
+      const option = new Option("Models unavailable. Reload to retry", "", true, true);
+      option.disabled = true;
+      select.replaceChildren(option);
+      const candidates = $("#best-candidates");
+      if (candidates) {
+        const empty = new Option("No models loaded", "");
+        empty.disabled = true;
+        candidates.replaceChildren(empty);
+      }
+    }
   }
 }
 
@@ -518,7 +642,7 @@ function availabilityFailure(error) {
   ].includes(error.data?.kind);
 }
 
-async function requestModelCompletion(model, messages, billingAcknowledged = false, maxTokens = null) {
+async function requestModelCompletion(model, messages, billingAcknowledged = false, maxTokens = null, onDelta = null) {
   const started = performance.now();
   try {
     const body = {
@@ -527,10 +651,12 @@ async function requestModelCompletion(model, messages, billingAcknowledged = fal
       billing_acknowledged: billingAcknowledged,
     };
     if (Number.isInteger(maxTokens)) body.max_tokens = maxTokens;
-    const result = await api("/api/chat", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
+    const result = onDelta
+      ? await streamChat(body, onDelta)
+      : await api("/api/chat", {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
     saveModelCheck(model, performance.now() - started, true);
     updateBestStatus();
     if (!modelState.councilRunning) renderCouncilParticipants();
@@ -659,10 +785,8 @@ function renderMarkdown(text) {
   return root;
 }
 
-function appendChatMessage(role, text, detail) {
-  const messages = $("#chat-messages");
-  const item = document.createElement("article");
-  item.className = `chat-message ${role}`;
+function fillChatMessage(item, role, text, detail) {
+  item.replaceChildren();
   if (role === "assistant") {
     item.append(renderMarkdown(text));
   } else {
@@ -694,11 +818,254 @@ function appendChatMessage(role, text, detail) {
     actions.append(copy);
     item.append(actions);
   }
-  messages.append(item);
-  messages.scrollTo({ top: messages.scrollHeight, behavior: "smooth" });
 }
 
-async function completeWithCurrentBest(messages) {
+function scrollChatToEnd(smooth = true) {
+  const messages = $("#chat-messages");
+  if (messages) messages.scrollTo({ top: messages.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+}
+
+function appendChatMessage(role, text, detail, { persist = true } = {}) {
+  const messages = $("#chat-messages");
+  const item = document.createElement("article");
+  item.className = `chat-message ${role}`;
+  fillChatMessage(item, role, text, detail);
+  messages.append(item);
+  scrollChatToEnd();
+  if (persist) recordChatEntry({ role, text, detail: detail || "" });
+  return item;
+}
+
+// A reply that fills in while it streams. Markdown is re-rendered at most once
+// per animation frame so long answers stay smooth.
+function createLiveReply() {
+  const messages = $("#chat-messages");
+  const item = document.createElement("article");
+  item.className = "chat-message assistant streaming";
+  let pending = null;
+  let frame = 0;
+  return {
+    update(text) {
+      if (!item.isConnected) {
+        messages.querySelector(".chat-message.typing")?.remove();
+        messages.append(item);
+      }
+      pending = text;
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        const nearBottom = messages.scrollHeight - messages.scrollTop - messages.clientHeight < 160;
+        item.replaceChildren(renderMarkdown(pending));
+        if (nearBottom) scrollChatToEnd(false);
+      });
+    },
+    finish(text, detail) {
+      cancelAnimationFrame(frame);
+      item.classList.remove("streaming");
+      if (!item.isConnected) messages.append(item);
+      fillChatMessage(item, "assistant", text, detail);
+      scrollChatToEnd();
+      recordChatEntry({ role: "assistant", text, detail: detail || "" });
+    },
+    discard() {
+      cancelAnimationFrame(frame);
+      item.remove();
+    },
+  };
+}
+
+// ---------------------------------------------------------------- saved chats
+// Conversations are stored in this browser (IndexedDB), per signed-in account,
+// so people can return to earlier chats. Nothing is uploaded to the server.
+const chatStore = (() => {
+  const DB_NAME = "model-hub";
+  const STORE = "chats";
+  let dbPromise = null;
+  const open = () => {
+    if (!("indexedDB" in window)) return Promise.reject(new Error("IndexedDB unavailable"));
+    dbPromise ||= new Promise((resolve, reject) => {
+      // Never leave the UI waiting on a storage layer that does not answer.
+      const timer = setTimeout(() => reject(new Error("Browser storage did not respond")), 4000);
+      const request = indexedDB.open(DB_NAME, 1);
+      request.onupgradeneeded = () => {
+        const store = request.result.createObjectStore(STORE, { keyPath: "id" });
+        store.createIndex("userId", "userId");
+      };
+      request.onsuccess = () => {
+        clearTimeout(timer);
+        const db = request.result;
+        db.onversionchange = () => { db.close(); dbPromise = null; };
+        resolve(db);
+      };
+      request.onerror = () => { clearTimeout(timer); reject(request.error); };
+      request.onblocked = () => { clearTimeout(timer); reject(new Error("Saved chats are open in an older tab")); };
+    }).catch(error => {
+      dbPromise = null;
+      throw error;
+    });
+    return dbPromise;
+  };
+  const run = async (mode, action) => {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE, mode);
+      const result = action(tx.objectStore(STORE));
+      tx.oncomplete = () => resolve(result?.result);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error("Browser storage transaction aborted"));
+    });
+  };
+  return {
+    save: chat => run("readwrite", store => store.put(chat)),
+    get: id => run("readonly", store => store.get(id)),
+    discard: id => run("readwrite", store => store.delete(id)),
+    async list(owner) {
+      const chats = await run("readonly", store => store.index("userId").getAll(owner));
+      return (chats || []).sort((a, b) => b.updatedAt - a.updatedAt);
+    },
+    async clear(owner) {
+      for (const chat of await this.list(owner)) await this.discard(chat.id);
+    },
+  };
+})();
+
+function newChatId() {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function clearChatView() {
+  $$("#chat-messages .chat-message").forEach(item => item.remove());
+}
+
+function startNewChat() {
+  modelState.chat = { id: newChatId(), userId, title: "", createdAt: Date.now(), updatedAt: Date.now(), entries: [] };
+  modelState.conversation = [];
+  clearChatView();
+  const title = $("#chat-title");
+  if (title) title.textContent = "New chat";
+  renderChatHistory();
+}
+
+let chatSaveTimer = null;
+function recordChatEntry(entry) {
+  if (!modelState.chat) startNewChat();
+  const chat = modelState.chat;
+  chat.entries.push(entry);
+  if (!chat.title && entry.role === "user" && entry.text) {
+    chat.title = entry.text.replace(/\s+/g, " ").trim().slice(0, 70);
+    const title = $("#chat-title");
+    if (title) title.textContent = chat.title;
+  }
+  persistCurrentChat();
+}
+
+function persistCurrentChat() {
+  clearTimeout(chatSaveTimer);
+  chatSaveTimer = setTimeout(async () => {
+    const chat = modelState.chat;
+    if (!chat || !chat.entries.length) return;
+    chat.updatedAt = Date.now();
+    chat.conversation = modelState.conversation;
+    try {
+      await chatStore.save(structuredClone(chat));
+      savePreference("last-chat", chat.id);
+      renderChatHistory();
+    } catch (error) {
+      console.warn("Could not save chat", error);
+    }
+  }, 250);
+}
+
+async function openSavedChat(id) {
+  const chat = await chatStore.get(id).catch(() => null);
+  if (!chat || chat.userId !== userId) return false;
+  modelState.chat = chat;
+  modelState.conversation = chat.conversation || [];
+  clearChatView();
+  for (const entry of chat.entries) {
+    if (entry.kind === "image") appendGeneratedImage(entry.src, entry.prompt, entry.modelName, { persist: false });
+    else appendChatMessage(entry.role, entry.text, entry.detail, { persist: false });
+  }
+  const title = $("#chat-title");
+  if (title) title.textContent = chat.title || "Untitled chat";
+  savePreference("last-chat", chat.id);
+  activateWorkspaceMode("chat");
+  setHistoryOpen(false);
+  scrollChatToEnd(false);
+  renderChatHistory();
+  return true;
+}
+
+function relativeTime(timestamp) {
+  const minutes = Math.round((Date.now() - timestamp) / 60000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours} h ago`;
+  const days = Math.round(hours / 24);
+  return days < 7 ? `${days} d ago` : new Date(timestamp).toLocaleDateString();
+}
+
+function historyNote(text) {
+  const note = document.createElement("p");
+  note.className = "helper-text";
+  note.textContent = text;
+  return note;
+}
+
+async function renderChatHistory() {
+  const list = $("#chat-history-list");
+  if (!list) return;
+  let chats = [];
+  try {
+    chats = await chatStore.list(userId);
+  } catch {
+    list.replaceChildren(historyNote("This browser cannot store chats (private browsing?)."));
+    return;
+  }
+  list.replaceChildren();
+  if (!chats.length) {
+    list.append(historyNote("No saved chats yet. Conversations are kept in this browser only."));
+    return;
+  }
+  for (const chat of chats) {
+    const row = document.createElement("div");
+    row.className = `history-item${chat.id === modelState.chat?.id ? " active" : ""}`;
+    const openButton = document.createElement("button");
+    openButton.type = "button";
+    openButton.className = "history-open";
+    const title = document.createElement("strong");
+    title.textContent = chat.title || "Untitled chat";
+    const meta = document.createElement("span");
+    meta.textContent = `${relativeTime(chat.updatedAt)} · ${chat.entries.length} messages`;
+    openButton.append(title, meta);
+    openButton.addEventListener("click", () => openSavedChat(chat.id));
+    const deleteButton = document.createElement("button");
+    deleteButton.type = "button";
+    deleteButton.className = "icon-button history-delete";
+    deleteButton.setAttribute("aria-label", `Delete chat: ${chat.title || "Untitled chat"}`);
+    deleteButton.textContent = "✕";
+    deleteButton.addEventListener("click", async () => {
+      await chatStore.discard(chat.id);
+      if (chat.id === modelState.chat?.id) startNewChat();
+      renderChatHistory();
+    });
+    row.append(openButton, deleteButton);
+    list.append(row);
+  }
+}
+
+function setHistoryOpen(open) {
+  const panel = $("#history-panel");
+  if (!panel) return;
+  panel.classList.toggle("open", open);
+  const scrim = $("#history-scrim");
+  if (scrim) scrim.hidden = !open;
+  $$("[data-toggle-history]").forEach(button => button.setAttribute("aria-expanded", String(open)));
+  if (open) renderChatHistory();
+}
+
+async function completeWithCurrentBest(messages, onDelta = null) {
   const needsVision = conversationHasImage(messages);
   const candidates = selectedBestCandidates().filter(model =>
     !needsVision || modelSupportsImages(model),
@@ -718,7 +1085,7 @@ async function completeWithCurrentBest(messages) {
       continue;
     }
     try {
-      const result = await requestModelCompletion(model, messages, billingAcknowledged);
+      const result = await requestModelCompletion(model, messages, billingAcknowledged, null, onDelta);
       return { result, model };
     } catch (error) {
       if (error.data?.kind === "shared_quota") throw error;
@@ -1487,7 +1854,15 @@ async function loadMediaModels(type) {
       option.dataset.source = model.source;
       select.add(option);
     }
-    if (!models.length) select.add(new Option("No configured models — add a provider key in My Providers", ""));
+    if (!models.length) {
+      select.add(new Option(`No ${type} models available on the shared plan`, ""));
+      const status = $("#media-status");
+      status.replaceChildren(
+        `No ${type} models are available to your account yet. Add your own key (Cloudflare Workers AI and Gemini have free tiers) under `,
+        Object.assign(document.createElement("a"), { href: "/providers", textContent: "My providers" }),
+        ", then come back here.",
+      );
+    }
     updateMediaBillingNote();
   } catch (error) {
     select.replaceChildren(new Option("Could not load media models", ""));
@@ -1508,6 +1883,31 @@ function updateMediaBillingNote() {
         : "";
 }
 
+function appendGeneratedImage(imageSource, prompt, modelName, { persist = true } = {}) {
+  const messages = $("#chat-messages");
+  const message = document.createElement("article");
+  message.className = "chat-message assistant generated-media-message";
+  const detail = document.createElement("small");
+  detail.className = "message-detail";
+  detail.textContent = `Generated image · ${modelName}`;
+  const image = document.createElement("img");
+  image.className = "generated-image";
+  image.alt = prompt ? `Generated image for: ${prompt}` : "Generated image";
+  image.src = imageSource;
+  image.loading = "lazy";
+  const fullSize = document.createElement("a");
+  fullSize.className = "generated-image-link";
+  fullSize.href = image.src;
+  fullSize.target = "_blank";
+  fullSize.rel = "noopener";
+  fullSize.setAttribute("aria-label", "Open generated image at full size in a new tab");
+  fullSize.append(image);
+  message.append(detail, fullSize);
+  messages.append(message);
+  scrollChatToEnd(false);
+  if (persist) recordChatEntry({ kind: "image", role: "assistant", src: imageSource, prompt, modelName });
+}
+
 function renderMediaResult(result) {
   const output = $("#media-output");
   output.replaceChildren();
@@ -1526,27 +1926,7 @@ function renderMediaResult(result) {
       ],
     });
     appendChatMessage("user", prompt || "Generate an image");
-    const messages = $("#chat-messages");
-    const message = document.createElement("article");
-    message.className = "chat-message assistant generated-media-message";
-    const detail = document.createElement("small");
-    detail.className = "message-detail";
-    detail.textContent = `Generated image · ${modelName}`;
-    const image = document.createElement("img");
-    image.className = "generated-image";
-    image.alt = prompt ? `Generated image for: ${prompt}` : "Generated image";
-    image.src = imageSource;
-    image.loading = "eager";
-    const fullSize = document.createElement("a");
-    fullSize.className = "generated-image-link";
-    fullSize.href = image.src;
-    fullSize.target = "_blank";
-    fullSize.rel = "noopener";
-    fullSize.setAttribute("aria-label", "Open generated image at full size in a new tab");
-    fullSize.append(image);
-    message.append(detail, fullSize);
-    messages.append(message);
-    messages.scrollTop = messages.scrollHeight;
+    appendGeneratedImage(imageSource, prompt, modelName);
     activateWorkspaceMode("chat");
   } else if (result.media_type === "video") {
     const video = document.createElement("video");
@@ -1934,10 +2314,13 @@ document.addEventListener("DOMContentLoaded", () => {
     try {
       const messages = [...modelState.conversation, { role: "user", content: text }];
       const payload = compactChatHistory(messages);
+      const live = createLiveReply();
+      const onDelta = partial => live.update(partial);
+      modelState.liveReply = live;
       let result;
       let usedModel;
       if (selectedId === AUTO_BEST_MODEL_ID) {
-        const completed = await completeWithCurrentBest(payload);
+        const completed = await completeWithCurrentBest(payload, onDelta);
         result = completed.result;
         usedModel = completed.model;
       } else {
@@ -1947,6 +2330,8 @@ document.addEventListener("DOMContentLoaded", () => {
             selectedModel,
             payload,
             selectedModel.billing_status !== "free",
+            null,
+            onDelta,
           );
         } catch (error) {
           if (!["shared_quota", "provider_rate_limit"].includes(error.data?.kind)) throw error;
@@ -1970,7 +2355,7 @@ document.addEventListener("DOMContentLoaded", () => {
           usedModel = modelState.models.find(model => model.id === alternatives[selected].id) || alternatives[selected];
           const acknowledged = confirmModelBilling(usedModel, "Personal provider fallback");
           if (usedModel.billing_status !== "free" && !acknowledged) return;
-          result = await requestModelCompletion(usedModel, payload, acknowledged);
+          result = await requestModelCompletion(usedModel, payload, acknowledged, null, onDelta);
         }
       }
       const answer = result.content || "The model returned an empty response.";
@@ -1978,13 +2363,43 @@ document.addEventListener("DOMContentLoaded", () => {
         ...messages,
         { role: "assistant", content: answer },
       ];
-      appendChatMessage("assistant", answer, modelLabel(usedModel));
+      const detail = result.interrupted
+        ? `${modelLabel(usedModel)} · stopped early: ${result.interrupted}`
+        : modelLabel(usedModel);
+      live.finish(answer, detail);
       loadUsage();
     } catch (error) {
-      appendChatMessage("assistant", `Error: ${error.message}`);
+      modelState.liveReply?.discard();
+      appendChatMessage("assistant", `Error: ${error.message}`, "", { persist: false });
       loadUsage();
     } finally {
+      modelState.liveReply = null;
       setChatBusy(false);
     }
   });
+});
+
+// Saved-chat controls and restoring the last conversation on load.
+document.addEventListener("DOMContentLoaded", async () => {
+  if (!$("#chat-messages")) return;
+  $$("[data-new-chat]").forEach(button => button.addEventListener("click", () => {
+    startNewChat();
+    activateWorkspaceMode("chat");
+    setHistoryOpen(false);
+    $("#chat-input")?.focus();
+  }));
+  $$("[data-toggle-history]").forEach(button => button.addEventListener("click", () => {
+    setHistoryOpen(!$("#history-panel")?.classList.contains("open"));
+  }));
+  $("#history-scrim")?.addEventListener("click", () => setHistoryOpen(false));
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape") setHistoryOpen(false);
+  });
+  $("#clear-chat-history")?.addEventListener("click", async () => {
+    if (!confirm("Delete all saved chats in this browser? This cannot be undone.")) return;
+    await chatStore.clear(userId).catch(() => {});
+    startNewChat();
+  });
+  const lastChat = readPreference("last-chat", null);
+  if (!(lastChat && await openSavedChat(lastChat))) startNewChat();
 });

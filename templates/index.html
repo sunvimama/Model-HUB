@@ -29,6 +29,17 @@
 
   <section class="stage workspace-panel">
     <section class="mode-view chat-view" data-mode-view="chat">
+      <div class="chat-toolbar">
+        <button type="button" class="chip-button" data-toggle-history aria-controls="history-panel" aria-expanded="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1M3.5 4v4h4M12 7.5V12l3 2"/></svg>
+          <span class="chip-label">History</span>
+        </button>
+        <h2 id="chat-title" class="chat-title">New chat</h2>
+        <button type="button" class="chip-button" data-new-chat>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          <span class="chip-label">New chat</span>
+        </button>
+      </div>
       <div id="chat-messages" class="chat-messages scroller" aria-live="polite">
         <div class="chat-empty">
           <div class="orb" aria-hidden="true"></div>
@@ -160,6 +171,17 @@
       <div id="media-output" class="media-output"></div>
     </form>
   </section>
+
+  <div id="history-scrim" class="history-scrim" hidden></div>
+  <aside id="history-panel" class="history-panel scroller" aria-label="Saved chats">
+    <header class="drawer-head">
+      <h2>Saved chats</h2>
+      <button type="button" class="icon-button" data-toggle-history aria-label="Close saved chats">✕</button>
+    </header>
+    <p class="helper-text">Chats are saved in this browser only, for your account. Clearing site data or using another device starts fresh.</p>
+    <div id="chat-history-list" class="history-list"></div>
+    <button id="clear-chat-history" type="button" class="ghost full-width">Delete all saved chats</button>
+  </aside>
 
   <div class="drawer-scrim" data-close-drawer hidden></div>
   <aside id="settings-drawer" class="drawer scroller" aria-label="Models and usage">

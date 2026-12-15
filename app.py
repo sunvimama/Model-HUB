@@ -1,4 +1,6 @@
+import gzip
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -7,7 +9,10 @@ import ssl
 from email.message import EmailMessage
 from datetime import timedelta
 
-from flask import Flask, current_app, g, jsonify, redirect, render_template, request, session, url_for
+from flask import (
+    Flask, Response, current_app, g, jsonify, redirect, render_template, request, session,
+    stream_with_context, url_for,
+)
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from dotenv import load_dotenv
@@ -197,7 +202,7 @@ def create_app(test_config=None):
         SESSION_COOKIE_SECURE=os.getenv("APP_ENV") == "production",
         SHARED_DAILY_REQUEST_LIMIT=int(os.getenv("SHARED_DAILY_REQUEST_LIMIT", "100")),
         SHARED_GLOBAL_DAILY_REQUEST_LIMIT=int(os.getenv("SHARED_GLOBAL_DAILY_REQUEST_LIMIT", "1000")),
-        SHARED_MODEL_CATALOG_TTL=int(os.getenv("SHARED_MODEL_CATALOG_TTL", "300")),
+        SHARED_MODEL_CATALOG_TTL=int(os.getenv("SHARED_MODEL_CATALOG_TTL", "1800")),
         CUSTOM_PROVIDER_HTTP_TIMEOUT=float(os.getenv("CUSTOM_PROVIDER_HTTP_TIMEOUT", "10")),
         CUSTOM_PROVIDER_MAX_RESPONSE_BYTES=int(os.getenv("CUSTOM_PROVIDER_MAX_RESPONSE_BYTES", "5000000")),
         MEDIA_CONNECT_TIMEOUT=float(os.getenv("MEDIA_CONNECT_TIMEOUT", "5")),
@@ -630,6 +635,13 @@ def create_app(test_config=None):
     @limiter.limit("120 per minute")
     def models_api():
         models = registry.models_for_user(g.current_user.id)
+        if not is_app_owner(app, g.current_user):
+            # Owner-only paid shared models are unusable for everyone else; not
+            # sending them cuts the payload by most of its size.
+            models = [
+                model for model in models
+                if model["source"] != "shared" or model["billing_status"] == "free"
+            ]
         return jsonify({"models": models, "provider_errors": registry.discovery_errors})
 
     @app.route("/api/media/models")
@@ -791,23 +803,74 @@ def create_app(test_config=None):
             },
         })
 
-    @app.route("/api/chat", methods=["POST"])
-    @limiter.limit("40 per minute;600 per hour")
-    def chat():
+    def _chat_request():
         data = request.get_json(silent=True) or {}
-        model_id = data.get("model")
         messages = data.get("messages", [])
         if not isinstance(messages, list) or not messages:
-            return jsonify({"error": "At least one chat message is required"}), 400
+            return None, (jsonify({"error": "At least one chat message is required"}), 400)
+        model_id = data.get("model")
         if not model_id or not isinstance(model_id, str):
-            return jsonify({"error": "model is required"}), 400
+            return None, (jsonify({"error": "model is required"}), 400)
         max_tokens = data.get("max_tokens")
         if max_tokens is not None and (
             isinstance(max_tokens, bool)
             or not isinstance(max_tokens, int)
             or not 1 <= max_tokens <= 2048
         ):
-            return jsonify({"error": "max_tokens must be an integer between 1 and 2048"}), 400
+            return None, (jsonify({"error": "max_tokens must be an integer between 1 and 2048"}), 400)
+        return data, None
+
+    def _routing_error_response(exc):
+        return jsonify({
+            "error": str(exc),
+            "kind": exc.kind,
+            "fallback_models": exc.fallback_models,
+            "retry_after_seconds": exc.retry_after_seconds,
+            "redirect_url": url_for("payment_required")
+            if exc.kind == "app_paid_model_restricted" else None,
+        }), exc.status_code
+
+    @app.route("/api/chat/stream", methods=["POST"])
+    @limiter.limit("40 per minute;600 per hour")
+    def chat_stream():
+        """Stream a reply as newline-delimited JSON events."""
+        data, error = _chat_request()
+        if error:
+            return error
+        try:
+            model, events = registry.stream(
+                g.current_user.id,
+                data["model"],
+                data["messages"],
+                billing_acknowledged=bool(data.get("billing_acknowledged")),
+                max_tokens=data.get("max_tokens"),
+            )
+        except RoutingError as exc:
+            return _routing_error_response(exc)
+        except Exception:
+            app.logger.exception("Streaming chat failed to start for %s", data["model"])
+            return jsonify({"error": "The selected provider failed. Check its configuration and try again."}), 502
+
+        def body():
+            yield json.dumps({"type": "start", "model_id": model["id"]}) + "\n"
+            for event in events:
+                yield json.dumps(event) + "\n"
+
+        return Response(
+            stream_with_context(body()),
+            mimetype="application/x-ndjson",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.route("/api/chat", methods=["POST"])
+    @limiter.limit("40 per minute;600 per hour")
+    def chat():
+        data, error = _chat_request()
+        if error:
+            return error
+        model_id = data["model"]
+        messages = data["messages"]
+        max_tokens = data.get("max_tokens")
         try:
             return jsonify(registry.complete(
                 g.current_user.id,
@@ -817,14 +880,7 @@ def create_app(test_config=None):
                 max_tokens=max_tokens,
             ))
         except RoutingError as exc:
-            return jsonify({
-                "error": str(exc),
-                "kind": exc.kind,
-                "fallback_models": exc.fallback_models,
-                "retry_after_seconds": exc.retry_after_seconds,
-                "redirect_url": url_for("payment_required")
-                if exc.kind == "app_paid_model_restricted" else None,
-            }), exc.status_code
+            return _routing_error_response(exc)
         except Exception:
             app.logger.exception("Chat completion failed for %s", model_id)
             return jsonify({"error": "The selected provider failed. Check its configuration and try again."}), 502
@@ -841,6 +897,23 @@ def create_app(test_config=None):
             "error": messages.get(exc.code, exc.description or exc.name),
             "kind": "rate_limited" if exc.code == 429 else None,
         }), exc.code
+
+    @app.after_request
+    def compress_api_json(response):
+        if (
+            request.path.startswith("/api/")
+            and not response.is_streamed
+            and not response.direct_passthrough
+            and response.mimetype == "application/json"
+            and "gzip" in request.headers.get("Accept-Encoding", "")
+            and "Content-Encoding" not in response.headers
+        ):
+            body = response.get_data()
+            if len(body) > 2048:
+                response.set_data(gzip.compress(body, compresslevel=6))
+                response.headers["Content-Encoding"] = "gzip"
+                response.headers.add("Vary", "Accept-Encoding")
+        return response
 
     @app.after_request
     def security_headers(response):

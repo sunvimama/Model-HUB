@@ -1,5 +1,6 @@
 from .adapters import ProviderAdapter, ProviderRequestError, parse_retry_after
 from .security import SafeSession, read_json_response, validate_base_url
+from .streaming import check_stream_response, sse_json_events
 
 
 class OpenAICompatibleAdapter(ProviderAdapter):
@@ -97,6 +98,37 @@ class OpenAICompatibleAdapter(ProviderAdapter):
 
     def stream_completion(self, messages, model_id=None):
         return self.chat_completion(messages, model_id=model_id, stream=True)
+
+    def open_stream(self, messages, model_id=None, max_tokens=None):
+        payload = {
+            "model": model_id,
+            "messages": messages,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+        url = f"{self.base_url}/chat/completions"
+        headers = {**self._headers(), "Accept": "text/event-stream"}
+        response = SafeSession(self.app).post(url, headers=headers, json=payload)
+        if response.status_code == 400:
+            # Some OpenAI-compatible servers reject stream_options; retry without it.
+            response.close()
+            payload.pop("stream_options")
+            response = SafeSession(self.app).post(url, headers=headers, json=payload)
+        check_stream_response(response)
+        return self._stream_events(response)
+
+    def _stream_events(self, response):
+        usage = None
+        for event in sse_json_events(response, self.max_bytes):
+            if event.get("usage"):
+                usage = event["usage"]
+            for choice in event.get("choices") or []:
+                text = (choice.get("delta") or {}).get("content")
+                if text:
+                    yield "delta", text
+        yield "usage", usage or {}
 
     def get_model_capabilities(self, model_id=None):
         return {"model_id": model_id, "chat": True, "streaming": True}

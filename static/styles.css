@@ -472,6 +472,54 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
 .media-output img, .media-output video { display: block; max-width: 100%; max-height: 62vh; border-radius: var(--radius); background: #000; box-shadow: var(--shadow); animation: rise-3d .8s var(--ease-out); }
 
 /* ==========================================================================
+   Chat toolbar, saved chats, streaming
+   ========================================================================== */
+.chat-toolbar {
+  display: flex; align-items: center; gap: 10px; width: min(100%, 820px); margin: 0 auto; padding: 12px 0 4px;
+}
+.chat-title {
+  flex: 1; min-width: 0; margin: 0; overflow: hidden; color: var(--muted); font-size: .88rem; font-weight: 600;
+  text-align: center; text-overflow: ellipsis; white-space: nowrap; letter-spacing: 0;
+}
+.chip-button {
+  --btn-bg: var(--surface); min-height: 34px; padding: 6px 12px; border-color: var(--line); border-radius: 999px;
+  color: #c9ccdc; font-size: .8rem; font-weight: 600;
+}
+.chip-button svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.history-panel {
+  position: fixed; z-index: 58; top: var(--topbar-h); bottom: 0; left: 76px; width: min(340px, 88vw);
+  display: flex; flex-direction: column; gap: 12px; padding: 18px 16px 20px; overflow-y: auto;
+  border-right: 1px solid var(--line); background: rgb(12 14 21 / .96); backdrop-filter: blur(24px);
+  box-shadow: 30px 0 80px -30px #000; transform: translateX(calc(-100% - 80px)); visibility: hidden;
+  transition: transform .5s var(--ease-out), visibility 0s linear .5s;
+}
+.history-panel.open { transform: none; visibility: visible; transition: transform .5s var(--ease-out); }
+.history-panel .drawer-head .icon-button { display: inline-flex; }
+.history-panel > .helper-text { margin: 0; }
+.history-scrim { position: fixed; inset: var(--topbar-h) 0 0; z-index: 57; background: rgb(3 4 8 / .5); backdrop-filter: blur(2px); animation: fade-in .3s; }
+.history-list { display: flex; flex-direction: column; gap: 4px; flex: 1; }
+.history-item { display: flex; align-items: center; gap: 4px; border-radius: 12px; transition: background .2s; animation: pop-in .35s var(--ease-spring) backwards; }
+.history-item:hover, .history-item.active { background: var(--surface-2); }
+.history-item.active { box-shadow: inset 3px 0 0 var(--accent); }
+.history-open {
+  --btn-bg: transparent; flex: 1; min-width: 0; flex-direction: column; align-items: flex-start; gap: 2px;
+  padding: 9px 10px; border-color: transparent; text-align: left; font-weight: 500;
+}
+.history-open:hover:not(:disabled) { transform: none; box-shadow: none; border-color: transparent; }
+.history-open strong { max-width: 100%; overflow: hidden; font-size: .86rem; text-overflow: ellipsis; white-space: nowrap; }
+.history-open span { color: var(--faint); font-size: .72rem; }
+.history-delete { opacity: 0; flex: 0 0 auto; }
+.history-item:hover .history-delete, .history-delete:focus-visible { opacity: 1; }
+.chat-message.streaming .md > :last-child::after {
+  content: ""; display: inline-block; width: .55em; height: 1.05em; margin-left: 2px; vertical-align: -.15em;
+  border-radius: 2px; background: var(--gradient); animation: caret 1s steps(2) infinite;
+}
+@keyframes caret { 50% { opacity: 0; } }
+.pill-select optgroup { color: var(--muted); font-style: normal; font-weight: 650; }
+.pill-select option { color: var(--text); }
+#media-status a { color: #b9b0ff; text-decoration: underline; }
+
+/* ==========================================================================
    3D scroll choreography: items tilt up from depth as they scroll into view.
    Uses scroll-driven animations where supported, a one-shot entrance otherwise.
    ========================================================================== */
@@ -608,6 +656,11 @@ body:not(.app-page) main:has(.auth-card) { display: grid; place-items: center; m
   .conversation-context-note { display: none; }
   .chat-message.user { max-width: 88%; }
   .drawer { top: var(--topbar-h); bottom: 0; }
+  .history-panel { left: 0; bottom: 0; z-index: 60; width: min(340px, 90vw); }
+  .history-scrim { z-index: 59; }
+  .history-delete { opacity: 1; }
+  .chat-toolbar { padding-top: 8px; }
+  .chip-button .chip-label { display: none; }
   .council-participants, .replacement-panel, .form-grid, .media-key-form, .media-key-panel { grid-template-columns: 1fr; }
   .council-form-footer { flex-direction: column; align-items: stretch; }
   .replacement-test-controls { grid-template-columns: 1fr; }

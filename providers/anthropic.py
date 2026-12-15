@@ -1,4 +1,6 @@
 from .openai import OpenAICompatibleAdapter
+from .security import SafeSession
+from .streaming import check_stream_response, sse_json_events
 
 
 class AnthropicCompatibleAdapter(OpenAICompatibleAdapter):
@@ -54,7 +56,7 @@ class AnthropicCompatibleAdapter(OpenAICompatibleAdapter):
                 })
         return blocks
 
-    def chat_completion(self, messages, model_id=None, stream=False, max_tokens=None):
+    def _payload(self, messages, model_id, max_tokens, stream):
         system = "\n".join(m["content"] for m in messages if m["role"] == "system")
         anthropic_messages = [
             {"role": m["role"], "content": self._anthropic_content(m["content"])}
@@ -69,6 +71,32 @@ class AnthropicCompatibleAdapter(OpenAICompatibleAdapter):
         }
         if system:
             payload["system"] = system
-        data = self._post("messages", payload)
+        return payload
+
+    def open_stream(self, messages, model_id=None, max_tokens=None):
+        response = SafeSession(self.app).post(
+            f"{self.base_url}/messages",
+            headers={**self._headers(), "Accept": "text/event-stream"},
+            json=self._payload(messages, model_id, max_tokens, True),
+        )
+        check_stream_response(response)
+        return self._stream_events(response)
+
+    def _stream_events(self, response):
+        usage = {}
+        for event in sse_json_events(response, self.max_bytes):
+            kind = event.get("type")
+            if kind == "message_start":
+                usage.update((event.get("message") or {}).get("usage") or {})
+            elif kind == "message_delta":
+                usage.update(event.get("usage") or {})
+            elif kind == "content_block_delta":
+                text = (event.get("delta") or {}).get("text")
+                if text:
+                    yield "delta", text
+        yield "usage", usage
+
+    def chat_completion(self, messages, model_id=None, stream=False, max_tokens=None):
+        data = self._post("messages", self._payload(messages, model_id, max_tokens, stream))
         content = "".join(block.get("text", "") for block in data.get("content", []) if block.get("type") == "text")
         return {"content": content, "usage": data.get("usage")}

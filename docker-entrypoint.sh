@@ -29,11 +29,22 @@ case "$WEB_CONCURRENCY" in
     ;;
 esac
 
+# Requests mostly wait on upstream AI providers (and streamed replies hold a
+# thread until they finish), so many threads per worker are cheap and keep the
+# site responsive on a small instance.
+GUNICORN_THREADS="${GUNICORN_THREADS:-16}"
+case "$GUNICORN_THREADS" in
+  ''|*[!0-9]*|0)
+    echo "GUNICORN_THREADS must be a positive integer" >&2
+    exit 1
+    ;;
+esac
+
 exec gunicorn \
   --bind "0.0.0.0:${PORT}" \
   --worker-class gthread \
   --workers "$WEB_CONCURRENCY" \
-  --threads 4 \
+  --threads "$GUNICORN_THREADS" \
   --timeout 240 \
   --graceful-timeout 30 \
   --access-logfile - \
