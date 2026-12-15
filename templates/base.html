@@ -2,29 +2,46 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#07080d">
   <meta name="csrf-token" content="{{ csrf_token }}">
-  <title>{% block title %}AI Hub{% endblock %}</title>
+  <title>{% block title %}Model Hub{% endblock %}</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
 </head>
-<body data-app-owner="{{ 'true' if is_app_owner else 'false' }}">
-  <header class="site-header">
-    <a class="brand" href="/">AI Hub</a>
-    <nav>
-      <a href="/">Chat</a>
-      <a href="/providers">My Providers</a>
-    </nav>
+<body class="{% block body_class %}{% endblock %}" data-app-owner="{{ 'true' if is_app_owner else 'false' }}">
+  <div class="backdrop-scene" aria-hidden="true">
+    <div class="aurora aurora-a"></div>
+    <div class="aurora aurora-b"></div>
+    <div class="aurora aurora-c"></div>
+    <div class="depth-grid"></div>
+  </div>
+  <header class="topbar">
+    <a class="brand" href="/">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span>Model Hub</span>
+    </a>
     {% if current_user %}
-    <div class="account">
-      <span>{{ current_user.email }}</span>
-      <form method="post" action="{{ url_for('logout') }}">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <button class="secondary" type="submit">Log out</button>
-      </form>
-    </div>
+    <nav class="topnav" aria-label="Main">
+      <a href="/" {% if request.path == '/' %}aria-current="page"{% endif %}>Workspace</a>
+      <a href="/providers" {% if request.path == '/providers' %}aria-current="page"{% endif %}>My providers</a>
+    </nav>
+    <details class="account-menu">
+      <summary aria-label="Account menu">
+        <span class="avatar" aria-hidden="true">{{ current_user.email[:1] | upper }}</span>
+      </summary>
+      <div class="account-panel">
+        <p class="account-email">{{ current_user.email }}</p>
+        <form method="post" action="{{ url_for('logout') }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button class="ghost full-width" type="submit">Log out</button>
+        </form>
+      </div>
+    </details>
     {% endif %}
   </header>
   <main>{% block content %}{% endblock %}</main>
   <script src="{{ url_for('static', filename='app.js') }}"></script>
+  <script src="{{ url_for('static', filename='ui.js') }}"></script>
 </body>
 </html>

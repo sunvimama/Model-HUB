@@ -1,179 +1,221 @@
 {% extends "base.html" %}
-{% block title %}AI Workspace{% endblock %}
+{% block title %}Workspace · Model Hub{% endblock %}
+{% block body_class %}app-page{% endblock %}
 {% block content %}
-<section class="page workspace" id="chat-app" data-user-id="{{ current_user.id }}">
-  <div class="page-heading workspace-heading">
-    <div>
-      <p class="eyebrow">YOUR AI WORKSPACE</p>
-      <h1>Think with more than one model.</h1>
-      <p class="subtitle">Chat with a single model, find your fastest checked model, or let a peer Council compare independent answers.</p>
-    </div>
-    <div class="workspace-badge"><span class="pulse-dot"></span> Providers connected live</div>
-  </div>
+<section class="workspace" id="chat-app" data-user-id="{{ current_user.id }}">
+  <nav class="rail" role="tablist" aria-label="Workspace mode">
+    <button type="button" class="mode-tab active" data-mode="chat" role="tab" aria-selected="true">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v8a2.5 2.5 0 0 1-2.5 2.5H10l-4.5 4v-4A2.5 2.5 0 0 1 4 13.5z"/></svg>
+      <span>Chat</span>
+    </button>
+    <button type="button" class="mode-tab" data-mode="council" role="tab" aria-selected="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="6" r="2.6"/><circle cx="5" cy="17" r="2.6"/><circle cx="19" cy="17" r="2.6"/><path d="M10.6 8.3 6.4 14.7M13.4 8.3l4.2 6.4M7.6 17h8.8"/></svg>
+      <span>Council</span>
+    </button>
+    <button type="button" class="mode-tab" data-mode="image" role="tab" aria-selected="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="1.8"/><path d="m4 18 5.5-5.5 4 4L16 14l4 4"/></svg>
+      <span>Image</span>
+    </button>
+    <button type="button" class="mode-tab" data-mode="video" role="tab" aria-selected="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="13" height="14" rx="3"/><path d="m16 10 5-3v10l-5-3z"/></svg>
+      <span>Video</span>
+    </button>
+    <span class="rail-spacer"></span>
+    <button type="button" class="rail-button" data-toggle-drawer aria-controls="settings-drawer" aria-expanded="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2.2"/><circle cx="10" cy="17" r="2.2"/></svg>
+      <span>Models</span>
+    </button>
+  </nav>
 
-  <div class="chat-layout">
-    <aside class="chat-sidebar">
-      <section class="control-card">
-        <div class="section-title">
-          <span class="step-number">01</span>
-          <div>
-            <h2>Choose a model</h2>
-            <p>Current Best uses recent successful speed checks.</p>
+  <section class="stage workspace-panel">
+    <section class="mode-view chat-view" data-mode-view="chat">
+      <div id="chat-messages" class="chat-messages scroller" aria-live="polite">
+        <div class="chat-empty">
+          <div class="orb" aria-hidden="true"></div>
+          <h1>What should we think through?</h1>
+          <p>Ask one model, let Current Best pick the fastest, or open the Council to have several models debate.</p>
+          <div class="suggestions">
+            <button type="button" class="suggestion" data-suggestion="Explain the trade-offs between PostgreSQL and SQLite for a small web app.">
+              <strong>Compare options</strong><span>PostgreSQL vs SQLite for a small app</span>
+            </button>
+            <button type="button" class="suggestion" data-suggestion="Summarise the key ideas of retrieval-augmented generation in five bullet points.">
+              <strong>Summarise a topic</strong><span>RAG in five bullet points</span>
+            </button>
+            <button type="button" class="suggestion" data-suggestion="Write a Python function that removes duplicate items from a list while keeping order.">
+              <strong>Write code</strong><span>Order-preserving de-duplication</span>
+            </button>
+            <button type="button" class="suggestion" data-suggestion="Help me plan a focused 3-day study schedule for learning SQL basics.">
+              <strong>Make a plan</strong><span>3-day SQL study schedule</span>
+            </button>
           </div>
         </div>
-        <label for="model-filter">Model library</label>
-        <select id="model-filter">
-          <option value="all">All available</option>
-          <option value="shared">Built-in providers</option>
-          <option value="custom">My providers</option>
-          <option value="free">Free models</option>
-          <option value="paid">Paid models</option>
-        </select>
-        <label for="model-select">Use for chat</label>
-        <select id="model-select">
-          <option value="">Loading models…</option>
-        </select>
-        <div class="candidate-tools">
-          <label for="best-candidates">Current Best candidates</label>
-          <select id="best-candidates" multiple size="5" aria-describedby="candidate-help">
-            <option value="">Loading candidates…</option>
-          </select>
-          <p id="candidate-help" class="helper-text">Select models to compare. Each check sends one provider request and may consume quota. The fastest successful check is preferred.</p>
-          <label class="toggle-row" for="allow-paid-fallback">
-            <input id="allow-paid-fallback" type="checkbox" checked>
-            <span>Include paid/unknown candidates</span>
-          </label>
-          <p class="helper-text">You’ll confirm before each paid or unknown-priced request.</p>
-          <button id="check-best-models" class="secondary full-width" type="button">Check selected models</button>
-          <p id="best-status" class="inline-status" role="status" aria-live="polite"></p>
-        </div>
-        <p id="model-status" class="inline-status" role="status"></p>
-      </section>
-
-      <section class="usage-panel control-card">
-        <div class="section-title compact">
-          <span class="usage-icon">↗</span>
-          <div>
-            <h2>Usage</h2>
-            <p>Rolling 24-hour shared allowance</p>
-          </div>
-        </div>
-        <p id="usage-summary" class="muted" aria-live="polite">Loading usage…</p>
-      </section>
-      <a class="button secondary providers-link" href="/providers">Manage My Providers <span aria-hidden="true">→</span></a>
-    </aside>
-
-    <section class="chat-panel workspace-panel">
-      <div class="mode-switch" role="tablist" aria-label="Workspace mode">
-        <button type="button" class="mode-tab active" data-mode="chat" role="tab" aria-selected="true">Chat</button>
-        <button type="button" class="mode-tab" data-mode="council" role="tab" aria-selected="false">Council <span class="tab-count">adaptive</span></button>
-        <button type="button" class="mode-tab" data-mode="image" role="tab" aria-selected="false">Image</button>
-        <button type="button" class="mode-tab" data-mode="video" role="tab" aria-selected="false">Video</button>
       </div>
-
-      <section class="mode-view chat-view" data-mode-view="chat">
-        <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
-        <p class="conversation-context-note">Conversation history is shared when you switch models. To review generated images, choose a vision-capable model.</p>
-        <form id="chat-form" class="chat-form">
-          <label class="visually-hidden" for="chat-input">Your message</label>
-          <textarea id="chat-input" placeholder="Ask a question…" required></textarea>
-          <button type="submit">Send <span aria-hidden="true">↑</span></button>
-        </form>
-      </section>
-
-      <section id="council-view" class="mode-view council-view" data-mode-view="council" hidden>
-        <details id="council-setup" class="council-setup" open>
-          <summary class="council-setup-summary">Council setup <span>Question and participants</span></summary>
-          <form id="council-form" class="council-form">
-            <div class="council-intro">
-              <p class="eyebrow">PEER-TO-PEER REVIEW</p>
-              <h2>Adaptive debate. Peer-built consensus.</h2>
-              <p>Models answer independently, review each other&rsquo;s key claims and revise, then the peer closest to the group&rsquo;s view writes a synthesis the others endorse or object to. Rounds the models no longer need, because they already agree, are skipped. No external judge decides the result.</p>
-            </div>
-            <label for="council-prompt">What should the Council discuss?</label>
-            <textarea id="council-prompt" rows="3" maxlength="8000" placeholder="Ask a question for the models to discuss…" required></textarea>
-            <div class="council-participants">
-              <div>
-                <p class="participants-label">Participants <span id="participant-count" class="muted"></span></p>
-                <p id="council-verified-help" class="helper-text">Test a model here to verify and auto-select it. Each test sends one provider request.</p>
-                <div id="council-selected-models" class="selected-model-chips" aria-live="polite"></div>
-              </div>
-              <details id="council-picker" class="council-picker" aria-describedby="council-cost-note">
-                <summary>
-                  <span id="council-picker-summary">Choose Council models</span>
-                  <span class="dropdown-chevron" aria-hidden="true">⌄</span>
-                </summary>
-                <div class="council-picker-panel">
-                  <label for="council-model-search">Search models</label>
-                  <input id="council-model-search" type="search" placeholder="Search by model or provider…">
-                  <div id="council-model-options" class="council-model-options" role="group" aria-label="Available Council models">
-                    <p class="helper-text">Loading models…</p>
-                  </div>
-                  <p id="council-picker-status" class="inline-status" role="status" aria-live="polite"></p>
-                </div>
-              </details>
-            </div>
-            <div class="council-form-footer">
-              <p id="council-cost-note" class="helper-text">Each Council run makes at most three short requests per participant. Paid/unknown models require confirmation.</p>
-              <button type="submit" id="run-council">Start Council <span aria-hidden="true">→</span></button>
-            </div>
-          </form>
-        </details>
-        <section id="council-progress" class="council-progress" hidden aria-live="polite">
-          <div class="progress-heading">
-            <span id="council-progress-label">Preparing Council…</span>
-            <span id="council-progress-count" class="muted"></span>
-          </div>
-          <div class="progress-track"><div id="council-progress-bar"></div></div>
-          <p id="council-status" class="inline-status"></p>
-        </section>
-        <div id="council-results" class="council-results" aria-live="polite"></div>
-        <section id="council-replacement" class="replacement-panel" hidden>
-          <div>
-            <p class="eyebrow">PARTICIPANT FAILURE</p>
-            <h3 id="replacement-heading">A model couldn’t complete its turn.</h3>
-            <p id="replacement-message" class="helper-text"></p>
-            <p id="replacement-options-help" class="helper-text"></p>
-          </div>
-          <label for="replacement-model">Choose a replacement</label>
-          <select id="replacement-model"></select>
-          <div id="replacement-test-tools" class="replacement-test-tools" hidden>
-            <label for="replacement-candidate">Or test another model</label>
-            <div class="replacement-test-controls">
-              <select id="replacement-candidate"></select>
-              <button id="test-replacement-model" type="button">Test model</button>
-            </div>
-            <p id="replacement-test-status" class="inline-status" role="status" aria-live="polite"></p>
-          </div>
-          <div class="replacement-actions">
-            <button id="replace-and-continue" type="button">Replace and continue</button>
-            <button id="continue-without-failed" class="secondary" type="button">Continue without this model</button>
-            <button id="keep-partial-results" class="secondary" type="button">Keep partial results</button>
-          </div>
-        </section>
-      </section>
-
-      <form id="media-form" class="media-form mode-view" data-mode-view="media" hidden>
-        <div class="council-intro">
-          <p class="eyebrow">CREATE</p>
-          <h2>Turn a prompt into media.</h2>
-          <p>Choose an enabled image or video provider. Paid and unknown-priced models require confirmation.</p>
+      <form id="chat-form" class="composer">
+        <label class="visually-hidden" for="chat-input">Your message</label>
+        <textarea id="chat-input" rows="1" placeholder="Ask anything…" required></textarea>
+        <div class="composer-bar">
+          <label class="visually-hidden" for="model-select">Model for chat</label>
+          <select id="model-select" class="pill-select">
+            <option value="">Loading models…</option>
+          </select>
+          <span class="composer-hint">Enter to send · Shift+Enter for a new line</span>
+          <button type="submit" class="send-button" aria-label="Send">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5"/></svg>
+          </button>
         </div>
-        <label for="media-model-select">Image/video model</label>
-        <select id="media-model-select" required>
-          <option value="">Loading models…</option>
-        </select>
-        <label for="media-prompt" class="visually-hidden">Media prompt</label>
-        <textarea id="media-prompt" rows="3" maxlength="2000" placeholder="Describe what to generate…" required></textarea>
-        <div class="media-form-actions">
-          <p id="media-billing-note" class="muted" aria-live="polite"></p>
-          <button type="submit">Generate <span aria-hidden="true">→</span></button>
-        </div>
-        <p id="media-status" class="form-status" role="status"></p>
-        <button id="check-media-job" class="secondary" type="button" hidden>Check video status</button>
-        <div id="media-output" class="media-output"></div>
       </form>
+      <p class="conversation-context-note">History carries over when you switch models. Long chats are condensed automatically to save tokens.</p>
     </section>
-  </div>
+
+    <section id="council-view" class="mode-view council-view scroller" data-mode-view="council" hidden>
+      <details id="council-setup" class="council-setup glass" open>
+        <summary class="council-setup-summary">Council setup <span>Question and participants</span></summary>
+        <form id="council-form" class="council-form">
+          <div class="council-intro">
+            <p class="eyebrow">Peer-to-peer review</p>
+            <h2>Adaptive debate. Peer-built consensus.</h2>
+            <p>Models answer independently, review each other&rsquo;s key claims and revise, then the peer closest to the group&rsquo;s view writes a synthesis the others endorse or object to. Rounds the models no longer need, because they already agree, are skipped. No external judge decides the result.</p>
+          </div>
+          <label for="council-prompt">What should the Council discuss?</label>
+          <textarea id="council-prompt" rows="3" maxlength="8000" placeholder="Ask a question for the models to discuss…" required></textarea>
+          <div class="council-participants">
+            <div>
+              <p class="participants-label">Participants <span id="participant-count" class="muted"></span></p>
+              <p id="council-verified-help" class="helper-text">Test a model here to verify and auto-select it. Each test sends one provider request.</p>
+              <div id="council-selected-models" class="selected-model-chips" aria-live="polite"></div>
+            </div>
+            <details id="council-picker" class="council-picker" aria-describedby="council-cost-note">
+              <summary>
+                <span id="council-picker-summary">Choose Council models</span>
+                <span class="dropdown-chevron" aria-hidden="true">⌄</span>
+              </summary>
+              <div class="council-picker-panel">
+                <label for="council-model-search">Search models</label>
+                <input id="council-model-search" type="search" placeholder="Search by model or provider…">
+                <div id="council-model-options" class="council-model-options" role="group" aria-label="Available Council models">
+                  <p class="helper-text">Loading models…</p>
+                </div>
+                <p id="council-picker-status" class="inline-status" role="status" aria-live="polite"></p>
+              </div>
+            </details>
+          </div>
+          <div class="council-form-footer">
+            <p id="council-cost-note" class="helper-text">Each Council run makes at most three short requests per participant. Paid/unknown models require confirmation.</p>
+            <button type="submit" id="run-council" class="primary">Start Council <span aria-hidden="true">→</span></button>
+          </div>
+        </form>
+      </details>
+      <section id="council-progress" class="council-progress glass" hidden aria-live="polite">
+        <div class="progress-heading">
+          <span id="council-progress-label">Preparing Council…</span>
+          <span id="council-progress-count" class="muted"></span>
+        </div>
+        <div class="progress-track"><div id="council-progress-bar"></div></div>
+        <p id="council-status" class="inline-status"></p>
+      </section>
+      <div id="council-results" class="council-results" aria-live="polite"></div>
+      <section id="council-replacement" class="replacement-panel glass" hidden>
+        <div>
+          <p class="eyebrow">Participant failure</p>
+          <h3 id="replacement-heading">A model couldn’t complete its turn.</h3>
+          <p id="replacement-message" class="helper-text"></p>
+          <p id="replacement-options-help" class="helper-text"></p>
+        </div>
+        <label for="replacement-model">Choose a replacement</label>
+        <select id="replacement-model"></select>
+        <div id="replacement-test-tools" class="replacement-test-tools" hidden>
+          <label for="replacement-candidate">Or test another model</label>
+          <div class="replacement-test-controls">
+            <select id="replacement-candidate"></select>
+            <button id="test-replacement-model" type="button">Test model</button>
+          </div>
+          <p id="replacement-test-status" class="inline-status" role="status" aria-live="polite"></p>
+        </div>
+        <div class="replacement-actions">
+          <button id="replace-and-continue" type="button" class="primary">Replace and continue</button>
+          <button id="continue-without-failed" class="secondary" type="button">Continue without this model</button>
+          <button id="keep-partial-results" class="secondary" type="button">Keep partial results</button>
+        </div>
+      </section>
+    </section>
+
+    <form id="media-form" class="media-form mode-view scroller" data-mode-view="media" hidden>
+      <div class="council-intro">
+        <p class="eyebrow">Create</p>
+        <h2>Turn a prompt into media.</h2>
+        <p>Choose an enabled image or video provider. Paid and unknown-priced models require confirmation; add your own key under My providers.</p>
+      </div>
+      <label for="media-model-select">Image/video model</label>
+      <select id="media-model-select" required>
+        <option value="">Loading models…</option>
+      </select>
+      <label for="media-prompt" class="visually-hidden">Media prompt</label>
+      <textarea id="media-prompt" rows="3" maxlength="2000" placeholder="Describe what to generate…" required></textarea>
+      <div class="media-form-actions">
+        <p id="media-billing-note" class="muted" aria-live="polite"></p>
+        <button type="submit" class="primary">Generate <span aria-hidden="true">→</span></button>
+      </div>
+      <p id="media-status" class="form-status" role="status"></p>
+      <button id="check-media-job" class="secondary" type="button" hidden>Check video status</button>
+      <div id="media-output" class="media-output"></div>
+    </form>
+  </section>
+
+  <div class="drawer-scrim" data-close-drawer hidden></div>
+  <aside id="settings-drawer" class="drawer scroller" aria-label="Models and usage">
+    <header class="drawer-head">
+      <h2>Models &amp; usage</h2>
+      <button type="button" class="icon-button" data-close-drawer aria-label="Close panel">✕</button>
+    </header>
+    <section class="control-card">
+      <div class="section-title">
+        <span class="step-number">01</span>
+        <div>
+          <h3>Model library</h3>
+          <p>Filter the models offered in the chat picker.</p>
+        </div>
+      </div>
+      <label for="model-filter">Show</label>
+      <select id="model-filter">
+        <option value="all">All available</option>
+        <option value="shared">Built-in providers</option>
+        <option value="custom">My providers</option>
+        <option value="free">Free models</option>
+        <option value="paid">Paid models</option>
+      </select>
+      <p id="model-status" class="inline-status" role="status"></p>
+    </section>
+    <section class="control-card">
+      <div class="section-title">
+        <span class="step-number">02</span>
+        <div>
+          <h3>Current Best</h3>
+          <p>Uses the fastest recently successful candidate.</p>
+        </div>
+      </div>
+      <label for="best-candidates">Candidates</label>
+      <select id="best-candidates" multiple size="6" aria-describedby="candidate-help">
+        <option value="">Loading candidates…</option>
+      </select>
+      <p id="candidate-help" class="helper-text">Ctrl/⌘-click to pick several. Each check sends one short provider request.</p>
+      <label class="toggle-row" for="allow-paid-fallback">
+        <input id="allow-paid-fallback" type="checkbox" checked>
+        <span>Include paid/unknown candidates</span>
+      </label>
+      <button id="check-best-models" class="secondary full-width" type="button">Check selected models</button>
+      <p id="best-status" class="inline-status" role="status" aria-live="polite"></p>
+    </section>
+    <section class="control-card usage-panel">
+      <div class="section-title">
+        <span class="step-number">↗</span>
+        <div>
+          <h3>Usage</h3>
+          <p>Rolling 24-hour shared allowance</p>
+        </div>
+      </div>
+      <p id="usage-summary" class="muted" aria-live="polite">Loading usage…</p>
+    </section>
+    <a class="button secondary full-width" href="/providers">Manage my providers <span aria-hidden="true">→</span></a>
+  </aside>
 </section>
 {% endblock %}

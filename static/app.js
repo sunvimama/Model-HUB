@@ -562,21 +562,140 @@ function confirmModelBilling(model, action) {
   );
 }
 
+// Minimal, safe Markdown: builds DOM nodes with textContent only (no innerHTML),
+// covering fenced code, headings, lists, quotes, bold, italics and inline code.
+function renderInlineMarkdown(parent, text) {
+  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\s][^*\n]*\*)/g;
+  let last = 0;
+  for (const match of text.matchAll(pattern)) {
+    if (match.index > last) parent.append(text.slice(last, match.index));
+    const token = match[0];
+    let node;
+    if (token.startsWith("`")) {
+      node = document.createElement("code");
+      node.textContent = token.slice(1, -1);
+    } else if (token.startsWith("**") || token.startsWith("__")) {
+      node = document.createElement("strong");
+      node.textContent = token.slice(2, -2);
+    } else {
+      node = document.createElement("em");
+      node.textContent = token.slice(1, -1);
+    }
+    parent.append(node);
+    last = match.index + token.length;
+  }
+  if (last < text.length) parent.append(text.slice(last));
+}
+
+function renderMarkdown(text) {
+  const root = document.createElement("div");
+  root.className = "md";
+  const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
+  let paragraph = [];
+  let list = null;
+  const flushParagraph = () => {
+    if (!paragraph.length) return;
+    const p = document.createElement("p");
+    renderInlineMarkdown(p, paragraph.join("\n"));
+    root.append(p);
+    paragraph = [];
+  };
+  const closeList = () => { list = null; };
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    const fence = line.match(/^\s*```\s*([\w+#.-]*)/);
+    if (fence) {
+      flushParagraph();
+      closeList();
+      const code = [];
+      index += 1;
+      while (index < lines.length && !/^\s*```/.test(lines[index])) {
+        code.push(lines[index]);
+        index += 1;
+      }
+      const pre = document.createElement("pre");
+      if (fence[1]) pre.dataset.lang = fence[1];
+      const codeNode = document.createElement("code");
+      codeNode.textContent = code.join("\n");
+      pre.append(codeNode);
+      root.append(pre);
+      continue;
+    }
+    const heading = line.match(/^(#{1,6})\s+(.*)$/);
+    const bullet = line.match(/^\s*[-*•]\s+(.*)$/);
+    const numbered = line.match(/^\s*\d+[.)]\s+(.*)$/);
+    const quote = line.match(/^>\s?(.*)$/);
+    if (!line.trim()) {
+      flushParagraph();
+      closeList();
+    } else if (heading) {
+      flushParagraph();
+      closeList();
+      const node = document.createElement(heading[1].length <= 2 ? "h3" : "h4");
+      renderInlineMarkdown(node, heading[2]);
+      root.append(node);
+    } else if (bullet || numbered) {
+      flushParagraph();
+      const tag = bullet ? "UL" : "OL";
+      if (!list || list.tagName !== tag) {
+        list = document.createElement(tag.toLowerCase());
+        root.append(list);
+      }
+      const item = document.createElement("li");
+      renderInlineMarkdown(item, (bullet || numbered)[1]);
+      list.append(item);
+    } else if (quote) {
+      flushParagraph();
+      closeList();
+      const node = document.createElement("blockquote");
+      renderInlineMarkdown(node, quote[1]);
+      root.append(node);
+    } else {
+      closeList();
+      paragraph.push(line);
+    }
+  }
+  flushParagraph();
+  return root;
+}
+
 function appendChatMessage(role, text, detail) {
   const messages = $("#chat-messages");
   const item = document.createElement("article");
   item.className = `chat-message ${role}`;
-  const content = document.createElement("p");
-  content.textContent = text;
-  item.append(content);
+  if (role === "assistant") {
+    item.append(renderMarkdown(text));
+  } else {
+    const content = document.createElement("p");
+    content.textContent = text;
+    item.append(content);
+  }
   if (detail) {
     const caption = document.createElement("small");
     caption.className = "message-detail";
     caption.textContent = detail;
     item.append(caption);
   }
+  if (role === "assistant" && text) {
+    const actions = document.createElement("div");
+    actions.className = "message-actions";
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.textContent = "Copy";
+    copy.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(text);
+        copy.textContent = "Copied";
+      } catch {
+        copy.textContent = "Copy failed";
+      }
+      setTimeout(() => { copy.textContent = "Copy"; }, 1600);
+    });
+    actions.append(copy);
+    item.append(actions);
+  }
   messages.append(item);
-  messages.scrollTop = messages.scrollHeight;
+  messages.scrollTo({ top: messages.scrollHeight, behavior: "smooth" });
 }
 
 async function completeWithCurrentBest(messages) {
@@ -927,7 +1046,9 @@ function councilOutcomeLabel(outcome, transcript) {
       : "Unanimous · every peer agreed after review, ratification skipped";
   }
   if (!outcome.objections.length && !outcome.abstentions) {
-    return `Endorsed by all ${outcome.ratifierCount} other peer${outcome.ratifierCount === 1 ? "" : "s"}`;
+    return outcome.ratifierCount === 1
+      ? "Endorsed by the other peer"
+      : `Endorsed by all ${outcome.ratifierCount} other peers`;
   }
   const parts = [`${outcome.endorsements}/${outcome.ratifierCount} endorsed`];
   if (outcome.objections.length) {
@@ -1757,10 +1878,24 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   const setChatBusy = busy => {
     modelState.chatBusy = busy;
+    chatForm?.classList.toggle("is-busy", busy);
     const button = chatForm?.querySelector('button[type="submit"]');
     if (button) {
       button.disabled = busy;
-      button.textContent = busy ? "Thinking…" : "Send ↑";
+      button.setAttribute("aria-label", busy ? "Waiting for the reply" : "Send");
+    }
+    const messages = $("#chat-messages");
+    messages?.querySelector(".chat-message.typing")?.remove();
+    if (busy && messages) {
+      const typing = document.createElement("article");
+      typing.className = "chat-message assistant typing";
+      typing.setAttribute("aria-label", "The model is writing a reply");
+      const dots = document.createElement("span");
+      dots.className = "typing-dots";
+      dots.append(document.createElement("i"), document.createElement("i"), document.createElement("i"));
+      typing.append(dots);
+      messages.append(typing);
+      messages.scrollTo({ top: messages.scrollHeight, behavior: "smooth" });
     }
   };
   if (chatForm) chatForm.addEventListener("submit", async event => {

@@ -50,9 +50,9 @@ When shared free quota/rate limits are reached, the router reports that and offe
 
 ## Current Best and Council
 
-The Chat workspace has a **Current Best** option. Choose its candidate models and use **Check selected models** to send a short real request to each candidate. Checks are scoped to the signed-in account in that browser, expire after seven days, and record response time and whether the model answered. Current Best tries recently successful candidates in speed order, then unchecked candidates, and lastly candidates with recent failed checks; it only moves on after an availability or rate-limit failure. User-owned paid or unknown-priced candidates require confirmation before each check or chat request; app-provided shared paid or unknown-priced models redirect non-owners to the payment placeholder. A check or completion may consume provider quota or incur charges.
+The Chat workspace has a **Current Best** option. Choose its candidate models and use **Check selected models** to send a short real request to each candidate. Checks are scoped to the signed-in account in that browser, expire after seven days, and record response time and whether the model answered. Current Best tries recently successful candidates in speed order, then unchecked candidates, and lastly candidates with recent failed checks; it only moves on after an availability or rate-limit failure. User-owned paid or unknown-priced candidates require confirmation before each check or chat request; app-provided shared paid or unknown-priced models are hidden from accounts other than the owner. A check or completion may consume provider quota or incur charges.
 
-The **Council** runs six sequential peer rounds: independent answers, cross-examination, rebuttals, final positions, combined-answer proposals, and a peer vote. Each participant makes one request per round (six completion requests per participant; eight participants use up to 48). Each model proposes a synthesis incorporating the strongest points from the discussion; participants then vote for the strongest proposal. The highest-voted synthesis is shown as the answer card and repeated as the final message in the group-chat timeline. Ties are disclosed and the first proposal is shown provisionally; no external judge decides the result. Round responses appear in a messenger-style group timeline, and per-round output limits (16–160 tokens) keep Council turns concise. The searchable checkbox dropdown (up to eight participants; no modifier key required) lists text-chat models and provides a per-model **Test** action; a successful test automatically selects the model, while only models with a recent successful response in the same browser can participate. Each test sends one real provider request and may consume quota or incur charges. Successful responses remain trusted for seven days. Only a model that fails is cooled down: the provider's `Retry-After` value is honored when present, otherwise the retry delay is 60 seconds; other models' successful checks are preserved. Built-in and private models can be mixed. User-owned paid or unknown-priced models require confirmation; non-owners of the app are redirected to the payment placeholder before testing or joining with shared paid or unknown-priced models. If a participant fails, the Council pauses and preserves every completed answer. You can continue without that participant or replace it and continue; only the replacement's missing turns are requested, and other completed turns are not repeated. Provider model discovery is cached server-side for five minutes and is not fetched for every Council completion. The app-wide shared request limit prevents futile replacement when exhausted.
+The **Council** is an adaptive peer debate with no external judge. (1) Every participant answers independently, in parallel, ending with a `KEY:` line that summarises its own claims. (2) Each participant sees its own answer plus the peers' KEY summaries, names the most important gap and revises, ending with `KEY:` and `AGREE: yes/no`; this round is skipped when the independent answers already clearly agree. (3) The participant whose position is closest to everyone else's (the medoid) writes one synthesis. (4) The other participants reply `ENDORSE` or `OBJECT: reason`; this round is skipped when every peer agreed after review. Later rounds see model-written summaries instead of truncated transcripts, so prompts stay small and complete: a Council makes between N+1 and 3N requests for N participants (the old fixed design made 6N). Per-round output limits are 260/240/380/32 tokens. Participants are chosen from a searchable list of text-chat models with a per-model **Test** action; only models with a recent successful response can participate, successful checks are trusted for seven days, and a failed model is cooled down using the provider's `Retry-After` (default 60 seconds). If a participant fails, the Council pauses and keeps every completed turn; you can continue without it or replace it, and only missing turns are requested. Chat requests send recent turns within a fixed budget plus a condensed digest of older turns and only the newest image, so long conversations do not grow request size.
 
 Council and Current Best requests use the regular chat API, so provider-specific usage/error accounting and shared request caps continue to apply. Current Best speed-check history is stored in browser local storage, not sent to the server.
 
@@ -91,44 +91,7 @@ Email verification is optional. Set `REQUIRE_EMAIL_VERIFICATION=true` to require
 
 When verification is enabled, verification and reset tokens are stored as hashes, expire, and can only be used once. Email verification links require a user-confirmed POST, so link scanners do not activate accounts just by opening the URL. Password changes invalidate existing login sessions. Registration, login, reset, and resend endpoints have rate limits. Legacy accounts are treated as verified when the verification column is added.
 
-## Docker VPS production deployment
-
-The included Docker Compose stack runs Gunicorn, PostgreSQL, Redis-backed rate limiting, and Caddy for automatic HTTPS. Deploy on a Linux VPS with Docker Compose v2. Point the domain's DNS A/AAAA records at the VPS and allow inbound TCP 80/443 (and UDP 443 for HTTP/3). Do not expose the app or database ports publicly.
-
-On the VPS, copy `.env.production.example` to `.env.production`, set restrictive file permissions, and replace every placeholder:
-
-```sh
-cp .env.production.example .env.production
-chmod 600 .env.production
-python -c 'import secrets; print(secrets.token_urlsafe(48))'
-python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'
-openssl rand -hex 32
-```
-
-Use those outputs for `SECRET_KEY`, `CREDENTIAL_MASTER_KEY`, and the 64-hex-character PostgreSQL/Redis passwords. Set `DOMAIN`, `APP_OWNER_EMAIL`, and only the shared provider keys you intend to offer. Keep the environment file and generated credentials off source control. The app refuses production startup with weak/missing secrets, SQLite, non-HTTPS public URLs, missing email delivery when email verification is enabled, or in-memory rate-limit storage.
-
-Start and inspect the stack:
-
-```sh
-docker compose --env-file .env.production config --quiet
-docker compose --env-file .env.production up -d --build
-docker compose --env-file .env.production ps
-docker compose --env-file .env.production logs -f web proxy
-```
-
-The app's `/health/live` endpoint checks process liveness; `/health/ready` and `/health` also verify database connectivity. Compose uses the ready endpoint for container health. Gunicorn logs go to container stdout/stderr. Configure an external uptime monitor for `https://DOMAIN/health/ready` and alert on unhealthy containers, SMTP delivery failures, and provider error/rate-limit metrics.
-
-Back up PostgreSQL regularly and test restores. The helper creates a mode-600 custom-format dump:
-
-```sh
-sh scripts/backup-postgres.sh .env.production ./backups
-```
-
-Schedule it with the VPS's cron/systemd timer, copy backups off the VPS to encrypted storage, and retain a tested copy of `CREDENTIAL_MASTER_KEY` separately; database backups alone cannot decrypt saved user credentials. Restore with `docker compose --env-file .env.production exec -T db sh -c 'pg_restore --clean --if-exists --username="$POSTGRES_USER" --dbname="$POSTGRES_DB"' < backup.dump`. Backups contain account/provider metadata and must be protected as sensitive data.
-
-The app image initializes the schema before Gunicorn starts unless `INIT_SCHEMA=false`; `WEB_CONCURRENCY` controls the worker count (default `2`). The web process listens on `PORT` when set (default `8000`), so managed container platforms can provide their required port. Take a database backup before upgrades that change models, and roll out schema-changing versions with a single app deployment at a time. This Compose setup is a single-VPS baseline, not a substitute for managed database backups, external secret management, or a full incident-response/penetration review. Verify DNS, email delivery, backup restoration, and provider connections in a staging deployment before opening registration publicly.
-
-## Free managed hosting
+## Deployment (Render + Neon)
 
 The root `render.yaml` configures a free Render Docker web service in Singapore. It also creates a free Render Key Value (Redis) instance in the same region and wires its internal URL into `RATELIMIT_STORAGE_URI` automatically. During Blueprint setup supply the Neon PostgreSQL connection string as `DATABASE_URL` (keep the SQLAlchemy-compatible form Neon provides) and a URL-safe Fernet key as `CREDENTIAL_MASTER_KEY` (`python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`); store that key in a password manager, because saved provider credentials cannot be decrypted without it. Email verification is off for this free deployment, so users can register and log in without an email provider; password reset is unavailable until one is configured. The app initializes its schema on startup, suitable for this single-instance hobby deployment.
 
