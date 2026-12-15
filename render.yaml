@@ -24,11 +24,23 @@ services:
         value: "false"
       - key: SECRET_KEY
         generateValue: true
+      # Must be a URL-safe Fernet key; Render's generateValue is standard base64.
+      # Generate with: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
       - key: CREDENTIAL_MASTER_KEY
-        generateValue: true
+        sync: false
       - key: DATABASE_URL
         sync: false
       - key: RATELIMIT_STORAGE_URI
-        sync: false
+        fromService:
+          type: keyvalue
+          name: model-hub-ratelimit
+          property: connectionString
       - key: APP_OWNER_EMAIL
         value: ""
+
+  - type: keyvalue
+    name: model-hub-ratelimit
+    region: singapore
+    plan: free
+    maxmemoryPolicy: allkeys-lru
+    ipAllowList: []
