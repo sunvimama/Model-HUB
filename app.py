@@ -204,6 +204,8 @@ def create_app(test_config=None):
         SHARED_GLOBAL_DAILY_REQUEST_LIMIT=int(os.getenv("SHARED_GLOBAL_DAILY_REQUEST_LIMIT", "1000")),
         SHARED_MODEL_CATALOG_TTL=int(os.getenv("SHARED_MODEL_CATALOG_TTL", "1800")),
         CUSTOM_PROVIDER_HTTP_TIMEOUT=float(os.getenv("CUSTOM_PROVIDER_HTTP_TIMEOUT", "10")),
+        PROVIDER_READ_TIMEOUT=float(os.getenv("PROVIDER_READ_TIMEOUT", "120")),
+        RATE_LIMIT_MAX_WAIT_SECONDS=float(os.getenv("RATE_LIMIT_MAX_WAIT_SECONDS", "20")),
         CUSTOM_PROVIDER_MAX_RESPONSE_BYTES=int(os.getenv("CUSTOM_PROVIDER_MAX_RESPONSE_BYTES", "5000000")),
         MEDIA_CONNECT_TIMEOUT=float(os.getenv("MEDIA_CONNECT_TIMEOUT", "5")),
         MEDIA_READ_TIMEOUT=float(os.getenv("MEDIA_READ_TIMEOUT", "180")),
@@ -739,6 +741,12 @@ def create_app(test_config=None):
         except RequestException:
             media.record_job_error(job)
             return jsonify({"error": "Could not check the media generation status. Please retry."}), 502
+
+    @app.route("/api/limits")
+    @limiter.limit("120 per minute")
+    def limits_api():
+        """Remaining provider quota per model, as last reported by each provider."""
+        return jsonify({"models": registry.model_limits(g.current_user.id)})
 
     @app.route("/api/usage")
     @limiter.limit("120 per minute")

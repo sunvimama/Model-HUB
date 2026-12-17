@@ -1,4 +1,7 @@
-from .adapters import ProviderAdapter, ProviderRequestError, parse_retry_after
+import re
+
+from .adapters import ProviderAdapter, ProviderRequestError, raise_for_provider_status
+from .ratelimits import parse_rate_limit_headers
 from .security import SafeSession, read_json_response, validate_base_url
 from .streaming import check_stream_response, sse_json_events
 
@@ -10,6 +13,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         self.api_key = api_key
         self.headers = headers or {}
         self.max_bytes = max_bytes
+        self.last_rate_limit = None
         validate_base_url(base_url)
 
     def _headers(self):
@@ -19,24 +23,15 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             result.setdefault("Authorization", f"Bearer {self.api_key}")
         return result
 
+    def _remember_limits(self, response):
+        self.last_rate_limit = parse_rate_limit_headers(response.headers)
+
     def _get(self, path):
         response = SafeSession(self.app).get(
             f"{self.base_url}/{path.lstrip('/')}",
             headers=self._headers(),
         )
-        if response.status_code == 429:
-            response.close()
-            raise ProviderRequestError(
-                "Provider rate limit reached",
-                response.status_code,
-                parse_retry_after(response.headers),
-            )
-        if response.status_code >= 400:
-            response.close()
-            raise ProviderRequestError("Provider rejected the request", response.status_code)
-        if response.status_code >= 300:
-            response.close()
-            raise ProviderRequestError("Provider redirects are not supported", response.status_code)
+        raise_for_provider_status(response)
         return read_json_response(response, self.max_bytes)
 
     def _post(self, path, payload):
@@ -45,19 +40,8 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             headers=self._headers(),
             json=payload,
         )
-        if response.status_code == 429:
-            response.close()
-            raise ProviderRequestError(
-                "Provider rate limit reached",
-                response.status_code,
-                parse_retry_after(response.headers),
-            )
-        if response.status_code >= 400:
-            response.close()
-            raise ProviderRequestError("Provider rejected the request", response.status_code)
-        if response.status_code >= 300:
-            response.close()
-            raise ProviderRequestError("Provider redirects are not supported", response.status_code)
+        self._remember_limits(response)
+        raise_for_provider_status(response)
         return read_json_response(response, self.max_bytes)
 
     def list_models(self):
@@ -83,17 +67,41 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         except Exception:
             return {"ok": False, "error": "Connection failed. Check the endpoint and credentials."}
 
+    @staticmethod
+    def reasoning_hint(model_id, max_tokens):
+        """A low reasoning effort for "thinking" models asked for a short reply.
+
+        Reasoning tokens count against max_tokens, so a thinking model given a
+        small budget can spend all of it thinking and return no answer.
+        """
+        if max_tokens is None or max_tokens > 1024 or not model_id:
+            return None
+        name = model_id.lower()
+        if "gemini-2.5-flash" in name:
+            return "none"
+        if "gpt-oss" in name or "gemini-2.5-pro" in name or "gemini-3" in name:
+            return "low"
+        return None
+
     def chat_completion(self, messages, model_id=None, stream=False, max_tokens=None):
         payload = {"model": model_id, "messages": messages, "stream": stream}
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
-        data = self._post(
-            "chat/completions",
-            payload,
-        )
+        hint = self.reasoning_hint(model_id, max_tokens)
+        if hint:
+            payload["reasoning_effort"] = hint
+        try:
+            data = self._post("chat/completions", payload)
+        except ProviderRequestError as exc:
+            if not hint or exc.status_code != 400:
+                raise
+            payload.pop("reasoning_effort")  # this provider/model rejects the hint
+            data = self._post("chat/completions", payload)
+        choice = (data.get("choices") or [{}])[0]
         return {
-            "content": data.get("choices", [{}])[0].get("message", {}).get("content", ""),
+            "content": strip_reasoning(choice.get("message", {}).get("content") or ""),
             "usage": data.get("usage"),
+            "finish_reason": choice.get("finish_reason"),
         }
 
     def stream_completion(self, messages, model_id=None):
@@ -111,11 +119,13 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         url = f"{self.base_url}/chat/completions"
         headers = {**self._headers(), "Accept": "text/event-stream"}
         response = SafeSession(self.app).post(url, headers=headers, json=payload)
+        self._remember_limits(response)
         if response.status_code == 400:
             # Some OpenAI-compatible servers reject stream_options; retry without it.
             response.close()
             payload.pop("stream_options")
             response = SafeSession(self.app).post(url, headers=headers, json=payload)
+            self._remember_limits(response)
         check_stream_response(response)
         return self._stream_events(response)
 
@@ -135,3 +145,16 @@ class OpenAICompatibleAdapter(ProviderAdapter):
 
     def get_usage_information(self):
         return {}
+
+
+_THINK_BLOCK = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
+
+
+def strip_reasoning(text):
+    """Drop <think>…</think> blocks some reasoning models put in the answer."""
+    if "<think>" not in text.lower():
+        return text
+    cleaned = _THINK_BLOCK.sub("", text)
+    if "<think>" in cleaned.lower():  # unterminated: the budget ran out mid-thought
+        cleaned = cleaned[: cleaned.lower().index("<think>")]
+    return cleaned.strip()

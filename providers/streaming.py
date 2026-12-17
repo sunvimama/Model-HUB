@@ -7,23 +7,11 @@ The generators yield ("delta", text) events and finally one ("usage", dict).
 """
 import json
 
-from .adapters import ProviderRequestError, parse_retry_after
+from .adapters import raise_for_provider_status
 
 
 def check_stream_response(response):
-    if response.status_code == 429:
-        response.close()
-        raise ProviderRequestError(
-            "Provider rate limit reached",
-            response.status_code,
-            parse_retry_after(response.headers),
-        )
-    if response.status_code >= 400:
-        response.close()
-        raise ProviderRequestError("Provider rejected the request", response.status_code)
-    if response.status_code >= 300:
-        response.close()
-        raise ProviderRequestError("Provider redirects are not supported", response.status_code)
+    raise_for_provider_status(response)
 
 
 def sse_json_events(response, max_bytes):

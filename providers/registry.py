@@ -1,9 +1,14 @@
 import json
+import math
+import time
 from datetime import timedelta
+
+import requests
 
 from models import CustomProvider, SharedUsageRecord, UsageRecord, User, db, utcnow
 from .access import is_app_owner
 from .adapters import ProviderRequestError
+from .ratelimits import RateLimitTracker, estimate_tokens
 from .shared import PROVIDER_SPECS, SharedProviders
 from .store import ProviderStore
 
@@ -76,6 +81,7 @@ class ProviderRegistry:
         self.shared = SharedProviders(app)
         self.discovery_errors = []
         self.catalog = CatalogCache(app)
+        self.limits = RateLimitTracker(app, self.catalog._redis)
 
     def _shared_catalog(self, provider_id):
         ttl = int(self.app.config.get("SHARED_MODEL_CATALOG_TTL", 1800))
@@ -266,167 +272,272 @@ class ProviderRegistry:
                 fallback_models=self.fallback_models(user_id),
             )
 
-    def _call_shared(self, user_id, model, messages, billing_acknowledged=False, max_tokens=None):
-        provider_id = model["provider_id"]
-        self._check_shared_access(user_id, model, billing_acknowledged)
-        try:
-            completion_args = {"model_id": model["model_id"]}
-            if max_tokens is not None:
-                completion_args["max_tokens"] = max_tokens
-            result = self.shared.adapter(provider_id).chat_completion(messages, **completion_args)
-        except ProviderRequestError as exc:
-            record = SharedUsageRecord(
-                user_id=user_id,
-                provider_id=provider_id,
-                model_id=model["model_id"],
-                requests=0,
-                error=True,
-                rate_limited=exc.rate_limited,
-            )
-            db.session.add(record)
-            db.session.commit()
-            if exc.rate_limited:
-                raise RoutingError(
-                    "The shared provider quota or rate limit was reached.",
-                    status_code=429,
-                    kind="provider_rate_limit",
-                    fallback_models=self.fallback_models(user_id),
-                    provider_id=provider_id,
-                    retry_after_seconds=exc.retry_after_seconds,
-                ) from exc
-            raise RoutingError(
-                "The shared provider rejected the request. Try another model or check server configuration.",
-                status_code=502,
-                kind="provider_error",
-            ) from exc
-        except Exception as exc:
-            db.session.add(SharedUsageRecord(
-                user_id=user_id,
-                provider_id=provider_id,
-                model_id=model["model_id"],
-                requests=0,
-                error=True,
-            ))
-            db.session.commit()
-            raise RoutingError(
-                "The shared provider is temporarily unavailable.",
-                status_code=502,
-                kind="provider_error",
-            ) from exc
+    # ------------------------------------------------------------ rate limits
+    def _sleep(self, seconds):
+        time.sleep(seconds)
 
-        usage = result.get("usage") or {}
-        input_tokens = self._token_count(usage, "prompt_tokens", "input_tokens", "inputTokens")
-        output_tokens = self._token_count(usage, "completion_tokens", "output_tokens", "outputTokens")
+    def _max_wait(self):
+        return float(self.app.config.get("RATE_LIMIT_MAX_WAIT_SECONDS", 20))
+
+    @staticmethod
+    def _human_seconds(seconds):
+        seconds = int(math.ceil(seconds))
+        if seconds < 90:
+            return f"{seconds}s"
+        if seconds < 5400:
+            return f"{round(seconds / 60)} min"
+        return f"{round(seconds / 3600, 1)} h"
+
+    def _pace(self, model_key, provider_name, model_id, messages, max_tokens, kind, **error_args):
+        """Wait out a short known limit, or refuse early without spending a request."""
+        snapshot = self.limits.get(model_key)
+        wait = RateLimitTracker.wait_needed(snapshot, estimate_tokens(messages, max_tokens))
+        if wait <= 0:
+            return
+        if wait <= self._max_wait():
+            self._sleep(wait)
+            return
+        daily = bool(snapshot and snapshot.get("daily_exhausted"))
+        raise RoutingError(
+            f"{provider_name} {'daily quota' if daily else 'rate limit'} for {model_id} is used up; "
+            f"it resets in about {self._human_seconds(wait)}. Pick another model or try again later.",
+            status_code=429,
+            kind=kind,
+            retry_after_seconds=int(math.ceil(wait)),
+            **error_args,
+        )
+
+    def _with_retries(self, model_key, adapter, invoke):
+        """Run invoke(); after a short provider rate limit, wait and retry once."""
+        for attempt in range(2):
+            try:
+                result = invoke()
+            except ProviderRequestError as exc:
+                self.limits.record_failure(model_key, exc)
+                retry = exc.retry_after_seconds
+                if attempt == 0 and exc.rate_limited and not exc.daily and retry and retry <= self._max_wait():
+                    self._sleep(retry)
+                    continue
+                raise
+            self.limits.record_success(model_key, getattr(adapter, "last_rate_limit", None))
+            return result
+
+    @staticmethod
+    def _sum_usage(first, second):
+        if not first:
+            return second
+        if not second:
+            return first
+        total = dict(second)
+        for key, value in first.items():
+            if isinstance(value, (int, float)) and isinstance(total.get(key), (int, float)):
+                total[key] += value
+        return total
+
+    def _complete(self, model_key, adapter, messages, model_id, max_tokens):
+        def invoke(budget):
+            args = {"model_id": model_id}
+            if budget is not None:
+                args["max_tokens"] = budget
+            return adapter.chat_completion(messages, **args)
+
+        result = self._with_retries(model_key, adapter, lambda: invoke(max_tokens))
+        if max_tokens is not None and not str(result.get("content") or "").strip():
+            # Reasoning models can spend a small budget thinking and answer
+            # nothing; one retry with room to spare fixes that.
+            bigger = min(max(max_tokens * 4, max_tokens + 1024), 4096)
+            retry = self._with_retries(model_key, adapter, lambda: invoke(bigger))
+            retry["usage"] = self._sum_usage(result.get("usage"), retry.get("usage"))
+            result = retry
+        return result
+
+    def _failure(self, exc, provider_name, model_id, personal=False, **rate_args):
+        """Map an upstream failure to a RoutingError the browser can act on."""
+        said = f" {provider_name} said: {exc.detail}" if getattr(exc, "detail", None) else ""
+        if isinstance(exc, ProviderRequestError):
+            if exc.rate_limited:
+                what = "daily quota" if exc.daily else "rate limit"
+                retry = exc.retry_after_seconds or (3600 if exc.daily else None)
+                return RoutingError(
+                    (f"Your personal provider {what} was reached." if personal
+                     else f"The shared {provider_name} {what} was reached for {model_id}.") + said,
+                    status_code=429,
+                    kind="personal_provider_rate_limit" if personal else "provider_rate_limit",
+                    retry_after_seconds=retry,
+                    **({} if personal else rate_args),
+                )
+            if exc.too_large:
+                return RoutingError(
+                    f"{provider_name} refused the request as too large for {model_id}'s limits. "
+                    "Shorten the conversation or choose a model with higher limits." + said,
+                    status_code=413,
+                    kind="provider_request_too_large",
+                )
+            return RoutingError(
+                ("Your personal provider rejected the request" if personal
+                 else f"{provider_name} rejected the request") + f" (HTTP {exc.status_code})." + said,
+                status_code=502,
+                kind="personal_provider_error" if personal else "provider_error",
+            )
+        if isinstance(exc, requests.Timeout):
+            message = f"{provider_name} did not answer in time. Try again or choose a faster model."
+        elif isinstance(exc, requests.ConnectionError):
+            message = f"{provider_name} could not be reached. Try again in a moment."
+        else:
+            message = (
+                "Your personal provider is temporarily unavailable." if personal
+                else f"The shared {provider_name} provider is temporarily unavailable."
+            )
+        return RoutingError(
+            message,
+            status_code=502,
+            kind="personal_provider_error" if personal else "provider_error",
+        )
+
+    def model_limits(self, user_id):
+        """Known remaining quota for the models this user can see."""
+        own_prefixes = tuple(
+            f"custom:{provider.id}:"
+            for provider in CustomProvider.query.filter_by(user_id=user_id).all()
+        )
+        result = {}
+        for key, snapshot in self.limits.all().items():
+            if key.startswith("shared:") or (own_prefixes and key.startswith(own_prefixes)):
+                result[key] = RateLimitTracker.public_view(snapshot)
+        return result
+
+    # ------------------------------------------------------------ completions
+    def _record_shared(self, user_id, model, requests=0, error=False, rate_limited=False, usage=None):
+        usage = usage or {}
+        input_tokens = self._token_count(usage, "prompt_tokens", "input_tokens", "inputTokens", "promptTokenCount")
+        output_tokens = self._token_count(usage, "completion_tokens", "output_tokens", "outputTokens", "candidatesTokenCount")
         db.session.add(SharedUsageRecord(
             user_id=user_id,
-            provider_id=provider_id,
+            provider_id=model["provider_id"],
             model_id=model["model_id"],
-            requests=1,
+            requests=requests,
+            error=error,
+            rate_limited=rate_limited,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            estimated_cost=self._estimated_cost(model, input_tokens, output_tokens),
+            estimated_cost=self._estimated_cost(model, input_tokens, output_tokens) if requests else None,
         ))
         db.session.commit()
+
+    def _record_custom(self, user_id, provider, model_id, requests=0, error=False, rate_limited=False, usage=None):
+        usage = usage or {}
+        db.session.add(UsageRecord(
+            user_id=user_id,
+            provider_id=provider.id,
+            model_id=model_id,
+            requests=requests,
+            errors=1 if error else 0,
+            rate_limits=1 if rate_limited else 0,
+            input_tokens=self._token_count(usage, "prompt_tokens", "input_tokens", "inputTokens", "promptTokenCount"),
+            output_tokens=self._token_count(usage, "completion_tokens", "output_tokens", "outputTokens", "candidatesTokenCount"),
+        ))
+        db.session.commit()
+
+    def _shared_rate_args(self, user_id, model):
+        return {"fallback_models": self.fallback_models(user_id), "provider_id": model["provider_id"]}
+
+    def _call_shared(self, user_id, model, messages, billing_acknowledged=False, max_tokens=None):
+        self._check_shared_access(user_id, model, billing_acknowledged)
+        name = model.get("provider_name") or model["provider_id"]
+        self._pace(
+            model["id"], name, model["model_id"], messages, max_tokens,
+            "provider_rate_limit", **self._shared_rate_args(user_id, model),
+        )
+        try:
+            adapter = self.shared.adapter(model["provider_id"])
+            result = self._complete(model["id"], adapter, messages, model["model_id"], max_tokens)
+        except Exception as exc:
+            limited = isinstance(exc, ProviderRequestError) and exc.rate_limited
+            self._record_shared(user_id, model, error=True, rate_limited=limited)
+            raise self._failure(
+                exc, name, model["model_id"], **self._shared_rate_args(user_id, model),
+            ) from exc
+        self._record_shared(user_id, model, requests=1, usage=result.get("usage"))
         return result
+
+    def _auto_free_models(self, models):
+        free_models = [
+            model for model in models
+            if model["source"] == "shared" and model["billing_status"] == "free"
+        ]
+        if not free_models:
+            raise RoutingError("No shared models explicitly classified as free are available.")
+        # Models with quota left first; known-exhausted ones last.
+        now = time.time()
+        free_models.sort(key=lambda m: RateLimitTracker.wait_needed(self.limits.get(m["id"]), 0, now) > 0)
+        return free_models[:10]
+
+    def _try_auto_free(self, models, attempt):
+        last_error = None
+        exhausted_providers = set()
+        tried = 0
+        for model in self._auto_free_models(models):
+            if model["provider_id"] in exhausted_providers or tried >= 5:
+                continue
+            tried += 1
+            try:
+                return attempt(model)
+            except RoutingError as exc:
+                if exc.kind == "provider_rate_limit":
+                    # Daily quotas (and OpenRouter's account-wide limit) cover
+                    # every model of the provider; per-minute limits are per model.
+                    if exc.retry_after_seconds and exc.retry_after_seconds >= 3600 or model["provider_id"] == "openrouter":
+                        exhausted_providers.add(exc.provider_id)
+                    last_error = exc
+                    continue
+                if exc.kind in {"shared_quota", "provider_request_too_large", "provider_error"}:
+                    last_error = exc
+                    if exc.kind == "shared_quota":
+                        break
+                    continue
+                raise
+        raise last_error
 
     def complete(self, user_id, registry_model_id, messages, billing_acknowledged=False, max_tokens=None):
         models = self.models_for_user(user_id)
         if registry_model_id == "auto:free":
-            free_models = [
-                model for model in models
-                if model["source"] == "shared" and model["billing_status"] == "free"
-            ][:10]
-            if not free_models:
-                raise RoutingError("No shared models explicitly classified as free are available.")
-            last_error = None
-            exhausted_providers = set()
-            for model in free_models:
-                if model["provider_id"] in exhausted_providers:
-                    continue
-                try:
-                    return self._call_shared(user_id, model, messages, max_tokens=max_tokens)
-                except RoutingError as exc:
-                    if exc.kind == "provider_rate_limit":
-                        exhausted_providers.add(exc.provider_id)
-                        last_error = exc
-                        continue
-                    if exc.kind != "shared_quota":
-                        raise
-                    last_error = exc
-            if last_error:
-                raise last_error
+            return self._try_auto_free(
+                models,
+                lambda model: self._call_shared(user_id, model, messages, max_tokens=max_tokens),
+            )
 
         if registry_model_id.startswith("shared:"):
             model = next((item for item in models if item["id"] == registry_model_id), None)
             if not model:
                 raise RoutingError("The selected shared model is no longer available.", 404, "model_unavailable")
-            return self._call_shared(
-                user_id,
-                model,
-                messages,
-                billing_acknowledged,
-                max_tokens,
-            )
+            return self._call_shared(user_id, model, messages, billing_acknowledged, max_tokens)
 
         if registry_model_id.startswith("custom:"):
-            parts = registry_model_id.split(":", 2)
-            if len(parts) != 3:
-                raise RoutingError("Invalid model identifier.")
-            _, provider_id, model_id = parts
-            provider = CustomProvider.query.filter_by(
-                user_id=user_id,
-                id=provider_id,
-                enabled=True,
-            ).first()
-            if not provider:
-                raise RoutingError("Model or provider is unavailable.", 404, "model_unavailable")
+            provider, model_id = self._custom_target(user_id, registry_model_id)
+            self._pace(
+                registry_model_id, provider.name, model_id, messages, max_tokens,
+                "personal_provider_rate_limit",
+            )
             try:
-                completion_args = {"model_id": model_id}
-                if max_tokens is not None:
-                    completion_args["max_tokens"] = max_tokens
-                result = ProviderStore(self.app)._adapter(provider).chat_completion(messages, **completion_args)
-            except ProviderRequestError as exc:
-                db.session.add(UsageRecord(
-                    user_id=user_id,
-                    provider_id=provider.id,
-                    model_id=model_id,
-                    requests=0,
-                    errors=1,
-                    rate_limits=1 if exc.rate_limited else 0,
-                ))
-                db.session.commit()
-                raise RoutingError(
-                    "Your personal provider rate limit was reached." if exc.rate_limited else "Your personal provider rejected the request.",
-                    status_code=429 if exc.rate_limited else 502,
-                    kind="personal_provider_rate_limit" if exc.rate_limited else "personal_provider_error",
-                    retry_after_seconds=exc.retry_after_seconds,
-                ) from exc
+                adapter = ProviderStore(self.app)._adapter(provider)
+                result = self._complete(registry_model_id, adapter, messages, model_id, max_tokens)
             except Exception as exc:
-                db.session.add(UsageRecord(
-                    user_id=user_id,
-                    provider_id=provider.id,
-                    model_id=model_id,
-                    requests=0,
-                    errors=1,
-                ))
-                db.session.commit()
-                raise RoutingError(
-                    "Your personal provider is temporarily unavailable.",
-                    status_code=502,
-                    kind="personal_provider_error",
-                ) from exc
-            usage = result.get("usage") or {}
-            db.session.add(UsageRecord(
-                user_id=user_id,
-                provider_id=provider.id,
-                model_id=model_id,
-                requests=1,
-                input_tokens=self._token_count(usage, "prompt_tokens", "input_tokens", "inputTokens"),
-                output_tokens=self._token_count(usage, "completion_tokens", "output_tokens", "outputTokens"),
-            ))
-            db.session.commit()
+                limited = isinstance(exc, ProviderRequestError) and exc.rate_limited
+                self._record_custom(user_id, provider, model_id, error=True, rate_limited=limited)
+                raise self._failure(exc, provider.name, model_id, personal=True) from exc
+            self._record_custom(user_id, provider, model_id, requests=1, usage=result.get("usage"))
             return result
         raise RoutingError("Invalid model identifier.")
+
+    def _custom_target(self, user_id, registry_model_id):
+        parts = registry_model_id.split(":", 2)
+        if len(parts) != 3:
+            raise RoutingError("Invalid model identifier.")
+        _, provider_id, model_id = parts
+        provider = CustomProvider.query.filter_by(user_id=user_id, id=provider_id, enabled=True).first()
+        if not provider:
+            raise RoutingError("Model or provider is unavailable.", 404, "model_unavailable")
+        return provider, model_id
 
     # ------------------------------------------------------------------ streaming
     def stream(self, user_id, registry_model_id, messages, billing_acknowledged=False, max_tokens=None):
@@ -438,137 +549,94 @@ class ProviderRegistry:
         """
         models = self.models_for_user(user_id)
         if registry_model_id == "auto:free":
-            free_models = [
-                model for model in models
-                if model["source"] == "shared" and model["billing_status"] == "free"
-            ][:10]
-            if not free_models:
-                raise RoutingError("No shared models explicitly classified as free are available.")
-            last_error = None
-            exhausted_providers = set()
-            for model in free_models:
-                if model["provider_id"] in exhausted_providers:
-                    continue
-                try:
-                    return self._open_shared_stream(user_id, model, messages, False, max_tokens)
-                except RoutingError as exc:
-                    if exc.kind == "provider_rate_limit":
-                        exhausted_providers.add(exc.provider_id)
-                        last_error = exc
-                        continue
-                    if exc.kind != "shared_quota":
-                        raise
-                    last_error = exc
-            raise last_error
+            return self._try_auto_free(
+                models,
+                lambda model: self._open_shared_stream(user_id, model, messages, False, max_tokens),
+            )
         if registry_model_id.startswith("shared:"):
             model = next((item for item in models if item["id"] == registry_model_id), None)
             if not model:
                 raise RoutingError("The selected shared model is no longer available.", 404, "model_unavailable")
             return self._open_shared_stream(user_id, model, messages, billing_acknowledged, max_tokens)
         if registry_model_id.startswith("custom:"):
-            parts = registry_model_id.split(":", 2)
-            if len(parts) != 3:
-                raise RoutingError("Invalid model identifier.")
-            _, provider_id, model_id = parts
-            provider = CustomProvider.query.filter_by(user_id=user_id, id=provider_id, enabled=True).first()
-            if not provider:
-                raise RoutingError("Model or provider is unavailable.", 404, "model_unavailable")
+            provider, model_id = self._custom_target(user_id, registry_model_id)
             return self._open_custom_stream(user_id, provider, model_id, messages, max_tokens)
         raise RoutingError("Invalid model identifier.")
 
     def _open_shared_stream(self, user_id, model, messages, billing_acknowledged, max_tokens):
-        provider_id = model["provider_id"]
         self._check_shared_access(user_id, model, billing_acknowledged)
+        name = model.get("provider_name") or model["provider_id"]
+        self._pace(
+            model["id"], name, model["model_id"], messages, max_tokens,
+            "provider_rate_limit", **self._shared_rate_args(user_id, model),
+        )
 
         def record(requests=0, error=False, rate_limited=False, usage=None):
-            usage = usage or {}
-            input_tokens = self._token_count(usage, "prompt_tokens", "input_tokens", "inputTokens")
-            output_tokens = self._token_count(usage, "completion_tokens", "output_tokens", "outputTokens")
-            db.session.add(SharedUsageRecord(
-                user_id=user_id,
-                provider_id=provider_id,
-                model_id=model["model_id"],
-                requests=requests,
-                error=error,
-                rate_limited=rate_limited,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                estimated_cost=self._estimated_cost(model, input_tokens, output_tokens) if requests else None,
-            ))
-            db.session.commit()
+            self._record_shared(user_id, model, requests, error, rate_limited, usage)
 
         try:
-            events = self.shared.adapter(provider_id).open_stream(
-                messages, model_id=model["model_id"], max_tokens=max_tokens,
+            adapter = self.shared.adapter(model["provider_id"])
+            events = self._with_retries(
+                model["id"], adapter,
+                lambda: adapter.open_stream(messages, model_id=model["model_id"], max_tokens=max_tokens),
             )
-        except ProviderRequestError as exc:
-            record(error=True, rate_limited=exc.rate_limited)
-            if exc.rate_limited:
-                raise RoutingError(
-                    "The shared provider quota or rate limit was reached.",
-                    status_code=429,
-                    kind="provider_rate_limit",
-                    fallback_models=self.fallback_models(user_id),
-                    provider_id=provider_id,
-                    retry_after_seconds=exc.retry_after_seconds,
-                ) from exc
-            raise RoutingError(
-                "The shared provider rejected the request. Try another model or check server configuration.",
-                status_code=502,
-                kind="provider_error",
-            ) from exc
         except Exception as exc:
-            record(error=True)
-            raise RoutingError(
-                "The shared provider is temporarily unavailable.", status_code=502, kind="provider_error",
+            record(error=True, rate_limited=isinstance(exc, ProviderRequestError) and exc.rate_limited)
+            raise self._failure(
+                exc, name, model["model_id"], **self._shared_rate_args(user_id, model),
             ) from exc
         return self._relay(events, model, record)
 
     def _open_custom_stream(self, user_id, provider, model_id, messages, max_tokens):
         model = {"id": f"custom:{provider.id}:{model_id}", "model_id": model_id, "provider_name": provider.name}
+        self._pace(model["id"], provider.name, model_id, messages, max_tokens, "personal_provider_rate_limit")
 
         def record(requests=0, error=False, rate_limited=False, usage=None):
-            usage = usage or {}
-            db.session.add(UsageRecord(
-                user_id=user_id,
-                provider_id=provider.id,
-                model_id=model_id,
-                requests=requests,
-                errors=1 if error else 0,
-                rate_limits=1 if rate_limited else 0,
-                input_tokens=self._token_count(usage, "prompt_tokens", "input_tokens", "inputTokens"),
-                output_tokens=self._token_count(usage, "completion_tokens", "output_tokens", "outputTokens"),
-            ))
-            db.session.commit()
+            self._record_custom(user_id, provider, model_id, requests, error, rate_limited, usage)
 
         try:
-            events = ProviderStore(self.app)._adapter(provider).open_stream(
-                messages, model_id=model_id, max_tokens=max_tokens,
+            adapter = ProviderStore(self.app)._adapter(provider)
+            events = self._with_retries(
+                model["id"], adapter,
+                lambda: adapter.open_stream(messages, model_id=model_id, max_tokens=max_tokens),
             )
-        except ProviderRequestError as exc:
-            record(error=True, rate_limited=exc.rate_limited)
-            raise RoutingError(
-                "Your personal provider rate limit was reached." if exc.rate_limited else "Your personal provider rejected the request.",
-                status_code=429 if exc.rate_limited else 502,
-                kind="personal_provider_rate_limit" if exc.rate_limited else "personal_provider_error",
-                retry_after_seconds=exc.retry_after_seconds,
-            ) from exc
         except Exception as exc:
-            record(error=True)
-            raise RoutingError(
-                "Your personal provider is temporarily unavailable.", status_code=502, kind="personal_provider_error",
-            ) from exc
+            record(error=True, rate_limited=isinstance(exc, ProviderRequestError) and exc.rate_limited)
+            raise self._failure(exc, provider.name, model_id, personal=True) from exc
         return self._relay(events, model, record)
 
     def _relay(self, events, model, record):
         def generate():
             usage = {}
             produced = False
+            in_think = False
             try:
                 for kind, value in events:
                     if kind == "delta":
-                        produced = True
-                        yield {"type": "delta", "text": value}
+                        # Hide <think>…</think> reasoning that some models stream inline.
+                        text = value
+                        if in_think or "<think>" in text:
+                            visible = []
+                            while text:
+                                if in_think:
+                                    end = text.find("</think>")
+                                    if end < 0:
+                                        text = ""
+                                        break
+                                    in_think = False
+                                    text = text[end + len("</think>"):].lstrip("\n")
+                                else:
+                                    start = text.find("<think>")
+                                    if start < 0:
+                                        visible.append(text)
+                                        break
+                                    visible.append(text[:start])
+                                    in_think = True
+                                    text = text[start + len("<think>"):]
+                            text = "".join(visible)
+                        if text:
+                            produced = True
+                            yield {"type": "delta", "text": text}
                     elif kind == "usage":
                         usage = value or {}
             except Exception:

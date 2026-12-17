@@ -15,6 +15,7 @@ const COUNCIL_CONCURRENCY = 4;
 // review round is skipped only when independent answers clearly coincide.
 const COUNCIL_AGREEMENT_THRESHOLD = 0.55;
 const AVAILABILITY_CHECK_MAX_TOKENS = 16;
+const COUNCIL_RATE_LIMIT_WAIT_SECONDS = 65;
 // Current Best defaults favour shared free models with generous rate limits.
 const RECOMMENDED_MODEL_PATTERNS = [
   { provider: "groq", pattern: /llama-3\.3-70b/i },
@@ -28,6 +29,8 @@ const workspace = $("#chat-app");
 const userId = workspace?.dataset.userId || "anonymous";
 const modelState = {
   models: [],
+  limits: {},
+  limitsFetchedAt: 0,
   conversation: [],
   checks: readPreference("model-checks", {}),
   councilFailure: null,
@@ -109,15 +112,56 @@ function recentModelCheck(model) {
   return check;
 }
 
+// Provider-reported quota for a model (from /api/limits), aged to "now".
+function modelLimit(model) {
+  const limit = modelState.limits[model.id];
+  if (!limit) return null;
+  const elapsed = (Date.now() - modelState.limitsFetchedAt) / 1000;
+  const age = seconds => Math.max(Math.ceil((seconds || 0) - elapsed), 0);
+  return { ...limit, cooldown: age(limit.cooldown_seconds), elapsed };
+}
+
+function compactNumber(value) {
+  if (!Number.isFinite(value)) return "?";
+  return value >= 10000 ? `${Math.round(value / 1000)}k` : value >= 1000 ? `${(value / 1000).toFixed(1)}k` : String(value);
+}
+
+function durationText(seconds) {
+  if (seconds < 90) return `${Math.max(Math.ceil(seconds), 1)}s`;
+  if (seconds < 5400) return `${Math.round(seconds / 60)} min`;
+  return `${(seconds / 3600).toFixed(1)} h`;
+}
+
+// "998/1000 requests · 5.4k/6k tokens left" or why the model is resting.
+function quotaText(model) {
+  const limit = modelLimit(model);
+  if (!limit) return "";
+  if (limit.cooldown > 0) {
+    return limit.daily_exhausted
+      ? `daily quota used, resets in ${durationText(limit.cooldown)}`
+      : `rate-limited, ready in ${durationText(limit.cooldown)}`;
+  }
+  const parts = [];
+  for (const [bucket, label] of [["requests", "requests"], ["tokens", "tokens"]]) {
+    const data = limit[bucket];
+    if (!data || data.remaining == null) continue;
+    const refilled = data.reset_in_seconds && limit.elapsed >= data.reset_in_seconds;
+    const remaining = refilled && data.limit != null ? data.limit : data.remaining;
+    parts.push(`${compactNumber(remaining)}${data.limit != null ? `/${compactNumber(data.limit)}` : ""} ${label}`);
+  }
+  return parts.length ? `${parts.join(" · ")} left` : "";
+}
+
 function modelCooldownRemaining(model) {
+  const limitCooldown = (modelLimit(model)?.cooldown || 0) * 1000;
   const check = modelState.checks[model.id];
-  if (!check || check.available) return 0;
+  if (!check || check.available) return limitCooldown;
   const storedCooldown = Number(check.cooldown_until);
   const checkedAt = Number(check.checked_at);
   const cooldownUntil = Number.isFinite(storedCooldown) && storedCooldown > 0
     ? storedCooldown
     : Number.isFinite(checkedAt) ? checkedAt + MODEL_FAILURE_TTL_MS : 0;
-  return Math.max(cooldownUntil - Date.now(), 0);
+  return Math.max(cooldownUntil - Date.now(), limitCooldown, 0);
 }
 
 function saveModelCheck(model, latencyMs, available, retryAfterSeconds = null) {
@@ -154,8 +198,9 @@ function rankedModels(models) {
   return [...models].sort((left, right) => {
     const leftCheck = recentModelCheck(left);
     const rightCheck = recentModelCheck(right);
-    const rank = check => !check ? 1 : check.available ? 0 : 2;
-    if (rank(leftCheck) !== rank(rightCheck)) return rank(leftCheck) - rank(rightCheck);
+    // Models resting after a rate limit go last, even if they passed a check.
+    const rank = (model, check) => modelLimit(model)?.cooldown > 0 ? 2 : !check ? 1 : check.available ? 0 : 2;
+    if (rank(left, leftCheck) !== rank(right, rightCheck)) return rank(left, leftCheck) - rank(right, rightCheck);
     if (leftCheck?.available && rightCheck?.available &&
         leftCheck.latency_ms !== rightCheck.latency_ms) {
       return leftCheck.latency_ms - rightCheck.latency_ms;
@@ -174,7 +219,7 @@ function verifiedCouncilModels() {
 }
 
 async function api(path, options = {}) {
-  const response = await fetch(path, {
+  const send = () => fetch(path, {
     ...options,
     headers: {
       "Content-Type": "application/json",
@@ -182,6 +227,15 @@ async function api(path, options = {}) {
       ...(options.headers || {}),
     },
   });
+  let response = await send();
+  // Render's proxy answers 502/503/504 (HTML, not our JSON) while the free
+  // instance wakes up or restarts. Reads are safe to repeat after a pause.
+  const method = (options.method || "GET").toUpperCase();
+  for (let attempt = 0; attempt < 2 && method === "GET" && [502, 503, 504].includes(response.status) &&
+       !(response.headers.get("Content-Type") || "").includes("json"); attempt += 1) {
+    await new Promise(resolve => setTimeout(resolve, 2500 * (attempt + 1)));
+    response = await send();
+  }
   if (!response.ok) throw await apiError(response);
   try {
     return await response.json();
@@ -201,7 +255,7 @@ async function apiError(response) {
     const fallback = {
       413: "That request is too large. Remove attachments or shorten the conversation.",
       429: "Too many requests. Wait a moment and try again.",
-      502: "The server is starting up or a provider is unavailable. Try again in a moment.",
+      502: "The server is waking up or restarting (Render free tier). Wait a few seconds and try again.",
       503: "The server is starting up. Try again in a moment.",
     };
     const error = new Error(data.error || fallback[response.status] || `Request failed (${response.status})`);
@@ -439,9 +493,10 @@ function renderCouncilParticipants() {
     name.textContent = model.display_name;
     const details = document.createElement("small");
     details.className = "council-model-details";
+    const quota = quotaText(model);
     details.textContent = `${model.provider_name} · ${model.billing_status} · ${
-      verified ? "recently successful" : cooldown ? `retry in ${Math.ceil(cooldown / 1000)}s` : "not tested"
-    }`;
+      cooldown ? `retry in ${durationText(cooldown / 1000)}` : verified ? "recently successful" : "not tested"
+    }${quota && !cooldown ? ` · ${quota}` : ""}`;
     label.append(checkbox, name, details);
     row.append(label);
     if (!verified) {
@@ -449,7 +504,7 @@ function renderCouncilParticipants() {
       testButton.type = "button";
       testButton.className = "secondary council-model-test";
       testButton.dataset.councilModelTest = model.id;
-      testButton.textContent = cooldown ? `Retry in ${Math.ceil(cooldown / 1000)}s` : "Test";
+      testButton.textContent = cooldown ? `Retry in ${durationText(cooldown / 1000)}` : "Test";
       testButton.disabled = cooldown > 0 || modelState.councilCheckRunning || modelState.councilRunning;
       row.append(testButton);
     }
@@ -504,6 +559,7 @@ function applyModelList(result) {
     renderModelOptions();
     renderBestCandidates();
     renderCouncilParticipants();
+    renderLimitsPanel();
     const status = $("#model-status");
     if (status) {
       const hidden = modelState.hiddenModelCount
@@ -551,9 +607,44 @@ function loadUsage() {
   usageRefreshTimer = setTimeout(refreshUsage, 1500);
 }
 
+async function refreshLimits() {
+  try {
+    const result = await api("/api/limits");
+    modelState.limits = result.models || {};
+    modelState.limitsFetchedAt = Date.now();
+  } catch {
+    return;
+  }
+  renderLimitsPanel();
+  if (!modelState.councilRunning && !modelState.councilCheckRunning) renderCouncilParticipants();
+}
+
+function renderLimitsPanel() {
+  const list = $("#model-limits");
+  if (!list) return;
+  const rows = modelState.models
+    .filter(model => modelState.limits[model.id])
+    .map(model => ({ model, text: quotaText(model), resting: modelCooldownRemaining(model) > 0 }))
+    .filter(row => row.text)
+    .sort((a, b) => Number(b.resting) - Number(a.resting) || modelLabel(a.model).localeCompare(modelLabel(b.model)));
+  list.replaceChildren(...rows.map(({ model, text, resting }) => {
+    const item = document.createElement("li");
+    item.className = resting ? "resting" : "";
+    const name = document.createElement("strong");
+    name.textContent = model.display_name;
+    const detail = document.createElement("span");
+    detail.textContent = `${model.provider_name} · ${text}`;
+    item.append(name, detail);
+    return item;
+  }));
+  const empty = $("#model-limits-empty");
+  if (empty) empty.hidden = rows.length > 0;
+}
+
 async function refreshUsage() {
   const summary = $("#usage-summary");
   if (!summary) return;
+  refreshLimits();
   try {
     const usage = await api("/api/usage");
     const account = usage.shared.limits.account;
@@ -1687,12 +1778,29 @@ async function runCouncil(prompt, participants, existingApprovals = new Set(), r
   renderCouncilResults(transcript, active, prompt);
   updateParticipantCount();
   const requestTurn = async (round, participant) => {
-    const result = await requestModelCompletion(
-      participant,
-      councilMessages(round.key, prompt, participant, transcript, active),
-      approved.has(participant.id),
-      COUNCIL_MAX_TOKENS[round.key],
-    );
+    let result;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        result = await requestModelCompletion(
+          participant,
+          councilMessages(round.key, prompt, participant, transcript, active),
+          approved.has(participant.id),
+          COUNCIL_MAX_TOKENS[round.key],
+        );
+        break;
+      } catch (error) {
+        // A per-minute limit clears quickly: wait it out instead of pausing
+        // the whole Council. (The server already absorbs waits up to ~20s.)
+        const wait = Number(error.data?.retry_after_seconds);
+        const limited = ["provider_rate_limit", "personal_provider_rate_limit"].includes(error.data?.kind);
+        if (!limited || attempt >= 2 || !(wait > 0 && wait <= COUNCIL_RATE_LIMIT_WAIT_SECONDS)) throw error;
+        updateCouncilProgress(
+          round, transcript, active,
+          `${participant.display_name} hit its rate limit; retrying in ${Math.ceil(wait)}s`,
+        );
+        await new Promise(resolve => setTimeout(resolve, Math.ceil(wait) * 1000 + 250));
+      }
+    }
     const content = String(result.content || "").trim();
     if (!content) {
       saveModelCheck(participant, 0, false);
@@ -2037,6 +2145,8 @@ document.addEventListener("DOMContentLoaded", () => {
   if (modelFilter) modelFilter.addEventListener("change", renderModelOptions);
   loadModels();
   loadUsage();
+  // Re-render quota countdowns locally; no extra requests.
+  if ($("#model-limits")) setInterval(() => { if (!document.hidden) renderLimitsPanel(); }, 15000);
   const modelSelect = $("#model-select");
   if (modelSelect) modelSelect.addEventListener("change", () => {
     savePreference("model-selection", modelSelect.value);

@@ -79,6 +79,7 @@ class AnthropicCompatibleAdapter(OpenAICompatibleAdapter):
             headers={**self._headers(), "Accept": "text/event-stream"},
             json=self._payload(messages, model_id, max_tokens, True),
         )
+        self._remember_limits(response)
         check_stream_response(response)
         return self._stream_events(response)
 
@@ -99,4 +100,8 @@ class AnthropicCompatibleAdapter(OpenAICompatibleAdapter):
     def chat_completion(self, messages, model_id=None, stream=False, max_tokens=None):
         data = self._post("messages", self._payload(messages, model_id, max_tokens, stream))
         content = "".join(block.get("text", "") for block in data.get("content", []) if block.get("type") == "text")
-        return {"content": content, "usage": data.get("usage")}
+        return {
+            "content": content,
+            "usage": data.get("usage"),
+            "finish_reason": "length" if data.get("stop_reason") == "max_tokens" else data.get("stop_reason"),
+        }

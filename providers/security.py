@@ -220,9 +220,14 @@ class SafeSession(requests.Session):
         self.mount("https://", _SafeHTTPSAdapter())
 
     def request(self, method, url, **kwargs):
+        # (connect, read): connecting should be quick, but a non-streamed
+        # completion sends nothing until the model has finished writing.
         kwargs.setdefault(
             "timeout",
-            float(self.app.config.get("CUSTOM_PROVIDER_HTTP_TIMEOUT", 10)),
+            (
+                float(self.app.config.get("CUSTOM_PROVIDER_HTTP_TIMEOUT", 10)),
+                float(self.app.config.get("PROVIDER_READ_TIMEOUT", 120)),
+            ),
         )
         kwargs.setdefault("stream", True)
         return super().request(method, url, **kwargs)

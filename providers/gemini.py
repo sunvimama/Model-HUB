@@ -1,4 +1,5 @@
-from .adapters import ProviderAdapter, ProviderRequestError, parse_retry_after
+from .adapters import ProviderAdapter, raise_for_provider_status
+from .ratelimits import parse_rate_limit_headers
 from .security import SafeSession, read_json_response, validate_base_url
 from .streaming import check_stream_response, sse_json_events
 
@@ -10,6 +11,7 @@ class GeminiCompatibleAdapter(ProviderAdapter):
         self.api_key = api_key
         self.headers = headers or {}
         self.max_bytes = max_bytes
+        self.last_rate_limit = None
         validate_base_url(base_url)
 
     def list_models(self):
@@ -17,16 +19,7 @@ class GeminiCompatibleAdapter(ProviderAdapter):
             f"{self.base_url}/models",
             headers={"Accept": "application/json", "x-goog-api-key": self.api_key, **self.headers},
         )
-        if response.status_code >= 400:
-            response.close()
-            raise ProviderRequestError(
-                "Provider rejected the request",
-                response.status_code,
-                parse_retry_after(response.headers) if response.status_code == 429 else None,
-            )
-        if response.status_code >= 300:
-            response.close()
-            raise ProviderRequestError("Provider redirects are not supported", response.status_code)
+        raise_for_provider_status(response)
         data = read_json_response(response, self.max_bytes)
         return [
             {
@@ -71,7 +64,7 @@ class GeminiCompatibleAdapter(ProviderAdapter):
             parts.append({"inlineData": {"mimeType": media_type, "data": image_data}})
         return parts
 
-    def _payload(self, messages, max_tokens):
+    def _payload(self, messages, max_tokens, model_id=None):
         contents = []
         for message in messages:
             if message["role"] == "system":
@@ -83,14 +76,19 @@ class GeminiCompatibleAdapter(ProviderAdapter):
         payload = {"contents": contents}
         if max_tokens is not None:
             payload["generationConfig"] = {"maxOutputTokens": max_tokens}
+            if model_id and "2.5-flash" in model_id and max_tokens <= 1024:
+                # Thinking tokens count against maxOutputTokens; a short reply
+                # could otherwise be spent entirely on thinking.
+                payload["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 0}
         return payload
 
     def open_stream(self, messages, model_id=None, max_tokens=None):
         response = SafeSession(self.app).post(
             f"{self.base_url}/models/{model_id}:streamGenerateContent?alt=sse",
             headers={"Content-Type": "application/json", "Accept": "text/event-stream", "x-goog-api-key": self.api_key, **self.headers},
-            json=self._payload(messages, max_tokens),
+            json=self._payload(messages, max_tokens, model_id),
         )
+        self.last_rate_limit = parse_rate_limit_headers(response.headers)
         check_stream_response(response)
         return self._stream_events(response)
 
@@ -108,29 +106,26 @@ class GeminiCompatibleAdapter(ProviderAdapter):
         }
 
     def chat_completion(self, messages, model_id=None, stream=False, max_tokens=None):
-        payload = self._payload(messages, max_tokens)
+        payload = self._payload(messages, max_tokens, model_id)
         response = SafeSession(self.app).post(
             f"{self.base_url}/models/{model_id}:generateContent",
             headers={"Content-Type": "application/json", "Accept": "application/json", "x-goog-api-key": self.api_key, **self.headers},
             json=payload,
         )
-        if response.status_code >= 400:
-            response.close()
-            raise ProviderRequestError(
-                "Provider rejected the request",
-                response.status_code,
-                parse_retry_after(response.headers) if response.status_code == 429 else None,
-            )
-        if response.status_code >= 300:
-            response.close()
-            raise ProviderRequestError("Provider redirects are not supported", response.status_code)
+        self.last_rate_limit = parse_rate_limit_headers(response.headers)
+        raise_for_provider_status(response)
         data = read_json_response(response, self.max_bytes)
         text = "".join(
             part.get("text", "")
             for candidate in data.get("candidates", [])
             for part in candidate.get("content", {}).get("parts", [])
         )
-        return {"content": text, "usage": data.get("usageMetadata")}
+        finish = next((c.get("finishReason") for c in data.get("candidates", []) if c.get("finishReason")), None)
+        return {
+            "content": text,
+            "usage": data.get("usageMetadata"),
+            "finish_reason": "length" if finish == "MAX_TOKENS" else (finish or "").lower() or None,
+        }
 
     def stream_completion(self, messages, model_id=None):
         return self.chat_completion(messages, model_id=model_id, stream=True)

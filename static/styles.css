@@ -518,6 +518,13 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
 .pill-select optgroup { color: var(--muted); font-style: normal; font-weight: 650; }
 .pill-select option { color: var(--text); }
 #media-status a { color: #b9b0ff; text-decoration: underline; }
+.limits-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.limits-list:empty { display: none; }
+.limits-list li { display: grid; gap: 2px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.limits-list li strong { overflow: hidden; font-size: .82rem; text-overflow: ellipsis; white-space: nowrap; }
+.limits-list li span { color: var(--muted); font-size: .74rem; }
+.limits-list li.resting { border-color: rgb(255 180 80 / .35); }
+.limits-list li.resting span { color: #f3c47c; }
 
 /* ==========================================================================
    3D scroll choreography: items tilt up from depth as they scroll into view.
