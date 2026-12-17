@@ -48,6 +48,10 @@ services:
         value: free
       - key: OPENROUTER_BILLING_STATUS
         value: unknown
+      # Workers AI includes 10,000 free neurons a day. On the Workers Free
+      # plan, requests past that fail instead of being billed.
+      - key: CLOUDFLARE_BILLING_STATUS
+        value: free
 
   - type: keyvalue
     name: model-hub-ratelimit
